@@ -273,12 +273,23 @@
     },
 
     openAdminEditor(sectionKey) {
-      if (typeof window.navigateToView === 'function') {
-        window.navigateToView('admin');
-      }
       if (window.AdminPanel && typeof window.AdminPanel.openSectionsEditor === 'function') {
+        if (typeof window.navigateToView === 'function') {
+          window.navigateToView('admin');
+        }
         window.AdminPanel.openSectionsEditor(sectionKey);
+        return;
       }
+      if (typeof window.goToAdminPage === 'function') {
+        window.goToAdminPage({ tab: 'secciones', section: sectionKey || 'home' });
+        return;
+      }
+      const storeId = (window.Store && window.Store.getCurrentStoreId) ? window.Store.getCurrentStoreId() : '';
+      const params = new URLSearchParams();
+      if (storeId && storeId !== 'principal') params.set('store', storeId);
+      params.set('tab', 'secciones');
+      if (sectionKey) params.set('section', sectionKey);
+      window.location.href = `/admin?${params.toString()}`;
     },
 
     // ── RENDERIZADO DINÁMICO DE VISTAS ──

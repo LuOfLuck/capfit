@@ -15,11 +15,131 @@
     measurementId: "G-RJFGW1349J"
   };
 
+  const REST_SESSION_KEY = 'capfit_fb_rest_session';
+
   let authInstance = null;
+  let authMode = null; // 'compat' | 'modular'
+  let modularAuthMod = null;
   let currentFirebaseUser = null;
   let authInitialized = false;
   let initPromise = null;
+  let lastInitError = null;
   const authStateListeners = [];
+
+  function notifyAuthListeners(user) {
+    authStateListeners.forEach(cb => {
+      try { cb(user); } catch (e) { console.error('Auth listener error:', e); }
+    });
+  }
+
+  // Construye un objeto compatible con FirebaseUser a partir de una sesión de Firebase Auth REST
+  function createRestFirebaseUser(sessionData) {
+    if (!sessionData || !sessionData.uid || !sessionData.idToken) return null;
+    const state = {
+      uid: sessionData.uid,
+      email: sessionData.email || '',
+      displayName: sessionData.displayName || '',
+      photoURL: sessionData.photoURL || '',
+      idToken: sessionData.idToken,
+      refreshToken: sessionData.refreshToken || '',
+      expiresAt: sessionData.expiresAt || (Date.now() + 50 * 60 * 1000)
+    };
+
+    const persistState = () => {
+      try {
+        sessionStorage.setItem(REST_SESSION_KEY, JSON.stringify(state));
+      } catch (_) {}
+    };
+    persistState();
+
+    const userObj = {
+      _isRestSession: true,
+      get uid() { return state.uid; },
+      get email() { return state.email; },
+      get displayName() { return state.displayName; },
+      get photoURL() { return state.photoURL; },
+      async getIdToken(forceRefresh = false) {
+        const needsRefresh = forceRefresh || (Date.now() > state.expiresAt - 60 * 1000);
+        if (needsRefresh && state.refreshToken) {
+          try {
+            const res = await fetch('/api/auth/firebase-rest', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'refreshToken', refreshToken: state.refreshToken })
+            });
+            const data = await res.json();
+            if (res.ok && data.ok && data.idToken) {
+              state.idToken = data.idToken;
+              if (data.refreshToken) state.refreshToken = data.refreshToken;
+              state.expiresAt = Date.now() + Number(data.expiresIn || 3600) * 1000;
+              persistState();
+            }
+          } catch (_) {}
+        }
+        return state.idToken;
+      },
+      async updateProfile(profile = {}) {
+        const token = await userObj.getIdToken(false);
+        const res = await fetch('/api/auth/firebase-rest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'updateProfile',
+            idToken: token,
+            displayName: profile.displayName,
+            photoURL: profile.photoURL
+          })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          if (profile.displayName !== undefined) state.displayName = profile.displayName;
+          if (profile.photoURL !== undefined) state.photoURL = profile.photoURL;
+          if (data.idToken) state.idToken = data.idToken;
+          if (data.refreshToken) state.refreshToken = data.refreshToken;
+          persistState();
+        }
+      }
+    };
+    return userObj;
+  }
+
+  function restoreRestSessionIfPresent() {
+    try {
+      const raw = sessionStorage.getItem(REST_SESSION_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return createRestFirebaseUser(parsed);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function callFirebaseRestBridge(action, payload = {}) {
+    const res = await fetch('/api/auth/firebase-rest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, ...payload })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      const err = new Error(data.error || 'Error en autenticación con Firebase.');
+      err.code = data.code || 'auth/internal-error';
+      throw err;
+    }
+    return data;
+  }
+
+  function isClientNetworkOrEnvBlock(err) {
+    if (!err) return false;
+    const code = String(err.code || '');
+    const msg = String(err.message || '');
+    return (
+      code === 'auth/network-request-failed' ||
+      code === 'auth/internal-error' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      /Failed to fetch|NetworkError|ERR_TUNNEL|CSP|Content Security Policy/i.test(msg)
+    );
+  }
 
   // Subdominio del portal administrativo / panel de control
   function isAdminPortalDomain() {
@@ -49,128 +169,413 @@
     return isAdminPortalDomain();
   }
 
-  // Inicializar SDK modular de Firebase desde CDN oficial
+  function loadClassicScript(src, timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
+      const existing = document.querySelector(`script[data-capfit-src="${src}"]`);
+      if (existing && existing.dataset.loaded === 'true') {
+        resolve();
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.dataset.capfitSrc = src;
+
+      // Heredar nonce CSP si el proxy de preview lo inyectó en otros scripts del documento
+      const nonceEl = document.querySelector('script[nonce]');
+      if (nonceEl && (nonceEl.nonce || nonceEl.getAttribute('nonce'))) {
+        script.nonce = nonceEl.nonce || nonceEl.getAttribute('nonce');
+      }
+
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          script.remove();
+          reject(new Error(`Timeout cargando ${src}`));
+        }
+      }, timeoutMs);
+
+      script.onload = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          script.dataset.loaded = 'true';
+          resolve();
+        }
+      };
+      script.onerror = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          script.remove();
+          reject(new Error(`No se pudo cargar ${src}`));
+        }
+      };
+      document.head.appendChild(script);
+    });
+  }
+
+  async function configureCompatAuthInstance() {
+    if (!window.firebase || typeof window.firebase.auth !== 'function') {
+      throw new Error('window.firebase.auth no disponible');
+    }
+
+    const app = (window.firebase.apps && window.firebase.apps.length)
+      ? window.firebase.apps[0]
+      : window.firebase.initializeApp(FIREBASE_CONFIG);
+    const auth = app.auth();
+
+    // En iframes donde localStorage/indexedDB está bloqueado, degradar a SESSION o NONE sin fallar
+    try {
+      await auth.setPersistence(window.firebase.auth.Auth.Persistence.LOCAL);
+    } catch (_) {
+      try {
+        await auth.setPersistence(window.firebase.auth.Auth.Persistence.SESSION);
+      } catch (__) {
+        try {
+          await auth.setPersistence(window.firebase.auth.Auth.Persistence.NONE);
+        } catch (___) {}
+      }
+    }
+
+    authMode = 'compat';
+    authInstance = auth;
+
+    authInstance.onAuthStateChanged((user) => {
+      if (user) {
+        try { sessionStorage.removeItem(REST_SESSION_KEY); } catch (_) {}
+        currentFirebaseUser = user;
+        notifyAuthListeners(user);
+      } else if (currentFirebaseUser && currentFirebaseUser._isRestSession) {
+        // Mantener la sesión REST activa si el SDK cliente no tiene sesión local
+        notifyAuthListeners(currentFirebaseUser);
+      } else {
+        currentFirebaseUser = null;
+        notifyAuthListeners(null);
+      }
+    });
+
+    return authInstance;
+  }
+
+  async function initCompatAuth(baseUrl) {
+    if (!window.firebase || !window.firebase.apps) {
+      await loadClassicScript(`${baseUrl}/firebase-app-compat.js`);
+    }
+    if (!window.firebase || typeof window.firebase.auth !== 'function') {
+      await loadClassicScript(`${baseUrl}/firebase-auth-compat.js`);
+    }
+    return configureCompatAuthInstance();
+  }
+
+  async function initModularAuth() {
+    const appMod = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js');
+    const authMod = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
+
+    const apps = appMod.getApps();
+    const app = apps.length ? apps[0] : appMod.initializeApp(FIREBASE_CONFIG);
+
+    let auth;
+    try {
+      const persistences = [
+        authMod.indexedDBLocalPersistence,
+        authMod.browserLocalPersistence,
+        authMod.browserSessionPersistence,
+        authMod.inMemoryPersistence
+      ].filter(Boolean);
+
+      if (typeof authMod.initializeAuth === 'function' && persistences.length > 0) {
+        auth = authMod.initializeAuth(app, {
+          persistence: persistences,
+          popupRedirectResolver: authMod.browserPopupRedirectResolver
+        });
+      } else {
+        auth = authMod.getAuth(app);
+      }
+    } catch (_) {
+      auth = authMod.getAuth(app);
+    }
+
+    modularAuthMod = authMod;
+    authMode = 'modular';
+    authInstance = auth;
+
+    authMod.onAuthStateChanged(authInstance, (user) => {
+      if (user) {
+        try { sessionStorage.removeItem(REST_SESSION_KEY); } catch (_) {}
+        currentFirebaseUser = user;
+        notifyAuthListeners(user);
+      } else if (currentFirebaseUser && currentFirebaseUser._isRestSession) {
+        notifyAuthListeners(currentFirebaseUser);
+      } else {
+        currentFirebaseUser = null;
+        notifyAuthListeners(null);
+      }
+    });
+
+    return authInstance;
+  }
+
+  // Inicializar SDK de Firebase Auth priorizando el bundle local ya cargado en index.html
   async function initAuth() {
+    const restoredRestUser = restoreRestSessionIfPresent();
+    if (restoredRestUser && !currentFirebaseUser) {
+      currentFirebaseUser = restoredRestUser;
+    }
+
     if (authInitialized && authInstance) return authInstance;
     if (initPromise) return initPromise;
 
     initPromise = (async () => {
-      try {
-        const { initializeApp, getApps } = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js');
-        const {
-          getAuth,
-          onAuthStateChanged
-        } = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
+      const errors = [];
 
-        const apps = getApps();
-        const app = apps.length ? apps[0] : initializeApp(FIREBASE_CONFIG);
-        authInstance = getAuth(app);
-
-        onAuthStateChanged(authInstance, (user) => {
-          currentFirebaseUser = user;
-          authStateListeners.forEach(cb => {
-            try { cb(user); } catch (e) { console.error('Auth listener error:', e); }
-          });
-        });
-
-        authInitialized = true;
-        console.log('✅ Firebase Auth inicializado para CAPFIT Store Owners.');
-        return authInstance;
-      } catch (err) {
-        console.warn('Nota: Carga de Firebase Auth SDK:', err.message);
-        authInitialized = false;
-        return null;
+      // 0. Prioridad máxima: SDK compat ya cargado estáticamente desde index.html (js/vendor/firebase-*-compat.js)
+      if (window.firebase && typeof window.firebase.auth === 'function') {
+        try {
+          const auth = await configureCompatAuthInstance();
+          authInitialized = true;
+          lastInitError = null;
+          return auth;
+        } catch (err) {
+          errors.push(`Preloaded Compat: ${err && err.message ? err.message : err}`);
+        }
       }
+
+      // 1. Ruta relativa local js/vendor (funciona bajo proxies con subruta y Vercel static)
+      try {
+        const auth = await initCompatAuth('js/vendor');
+        authInitialized = true;
+        lastInitError = null;
+        return auth;
+      } catch (err) {
+        errors.push(`Local js/vendor: ${err && err.message ? err.message : err}`);
+      }
+
+      // 2. Fallback CDN compat (gstatic)
+      try {
+        const auth = await initCompatAuth('https://www.gstatic.com/firebasejs/10.13.0');
+        authInitialized = true;
+        lastInitError = null;
+        return auth;
+      } catch (err) {
+        errors.push(`Compat CDN: ${err && err.message ? err.message : err}`);
+      }
+
+      // 3. Fallback ESM modular CDN (gstatic)
+      try {
+        const auth = await initModularAuth();
+        authInitialized = true;
+        lastInitError = null;
+        return auth;
+      } catch (err) {
+        errors.push(`ESM CDN: ${err && err.message ? err.message : err}`);
+      }
+
+      lastInitError = errors.join(' | ');
+      console.warn('Nota: Carga de Firebase Auth SDK:', lastInitError);
+      authInitialized = false;
+      authInstance = null;
+      initPromise = null;
+      if (currentFirebaseUser) {
+        notifyAuthListeners(currentFirebaseUser);
+      }
+      return null;
     })();
 
     return initPromise;
   }
 
+  function buildInitError() {
+    const detail = lastInitError ? ` (${lastInitError})` : '';
+    return new Error(`No se pudo inicializar Firebase Auth SDK${detail}`);
+  }
+
   // Iniciar sesión con Google (Popup)
   async function signInWithGoogle() {
     const auth = await initAuth();
-    if (!auth) throw new Error('No se pudo inicializar Firebase Auth SDK.');
-
-    const { GoogleAuthProvider, signInWithPopup } = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: 'select_account' });
+    if (!auth) throw buildInitError();
 
     try {
-      const result = await signInWithPopup(auth, provider);
+      let result;
+      if (authMode === 'modular' && modularAuthMod) {
+        const provider = new modularAuthMod.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        result = await modularAuthMod.signInWithPopup(auth, provider);
+      } else {
+        const provider = new window.firebase.auth.GoogleAuthProvider();
+        provider.setCustomParameters({ prompt: 'select_account' });
+        result = await auth.signInWithPopup(provider);
+      }
+      try { sessionStorage.removeItem(REST_SESSION_KEY); } catch (_) {}
       currentFirebaseUser = result.user;
       return result.user;
     } catch (err) {
       console.error('Error Google Sign-In:', err);
+      const currentHost = window.location.hostname || window.location.host || 'desconocido';
+      if (err.code === 'auth/unauthorized-domain') {
+        throw new Error(`El dominio de esta vista previa ("${currentHost}") no está autorizado en Firebase Auth. Agregá exactamente "${currentHost}" en Firebase Console → Authentication → Settings → Authorized domains, o iniciá sesión abajo con tu Email y Contraseña.`);
+      }
       if (err.code === 'auth/popup-blocked') {
-        throw new Error('El navegador bloqueó la ventana emergente de Google. Permití ventanas emergentes o abrí la app en una pestaña nueva.');
+        throw new Error('El navegador bloqueó la ventana emergente de Google. Abrí la vista previa en una pestaña nueva (ícono ↗) o iniciá sesión con tu Email y Contraseña.');
       }
       if (err.code === 'auth/popup-closed-by-user') {
-        throw new Error('Inicio de sesión cancelado.');
+        throw new Error(`La ventana de Google se cerró antes de completar el acceso (dominio actual del visor: "${currentHost}"). Si la ventana mostró "The requested action is invalid", agregá "${currentHost}" en Firebase Console → Authorized domains, o iniciá sesión con Email y Contraseña.`);
+      }
+      if (isClientNetworkOrEnvBlock(err)) {
+        throw new Error(`El visor embebido de Antigravity ("${currentHost}") bloquea conexiones directas/popups hacia Google OAuth. Abrí la vista previa en una pestaña nueva (ícono ↗) o iniciá sesión directamente con tu Email y Contraseña.`);
       }
       throw err;
     }
   }
 
-  // Iniciar sesión con Email y Contraseña
+  // Iniciar sesión con Email y Contraseña (con puente automático por backend si el iframe bloquea googleapis)
   async function signInWithEmail(email, password) {
+    const cleanEmail = String(email || '').trim();
+    const cleanPass = String(password || '').trim();
     const auth = await initAuth();
-    if (!auth) throw new Error('No se pudo inicializar Firebase Auth SDK.');
 
-    const { signInWithEmailAndPassword } = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
-
-    try {
-      const result = await signInWithEmailAndPassword(auth, email.trim(), password.trim());
-      currentFirebaseUser = result.user;
-      return result.user;
-    } catch (err) {
-      console.error('Error Email Sign-In:', err);
-      if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
-        throw new Error('Email o contraseña incorrectos.');
+    if (auth) {
+      try {
+        let result;
+        if (authMode === 'modular' && modularAuthMod) {
+          result = await modularAuthMod.signInWithEmailAndPassword(auth, cleanEmail, cleanPass);
+        } else {
+          result = await auth.signInWithEmailAndPassword(cleanEmail, cleanPass);
+        }
+        try { sessionStorage.removeItem(REST_SESSION_KEY); } catch (_) {}
+        currentFirebaseUser = result.user;
+        return result.user;
+      } catch (err) {
+        if (!isClientNetworkOrEnvBlock(err)) {
+          console.error('Error Email Sign-In:', err);
+          if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password' || err.code === 'auth/invalid-credential') {
+            throw new Error('Email o contraseña incorrectos.');
+          }
+          if (err.code === 'auth/invalid-email') {
+            throw new Error('El formato del correo electrónico no es válido.');
+          }
+          if (err.code === 'auth/operation-not-allowed') {
+            throw new Error('El proveedor Email/Contraseña requiere activación en Firebase Console.');
+          }
+          throw err;
+        }
       }
-      if (err.code === 'auth/invalid-email') {
-        throw new Error('El formato del correo electrónico no es válido.');
-      }
-      if (err.code === 'auth/operation-not-allowed') {
-        throw new Error('El proveedor Email/Contraseña requiere activación en Firebase Console. Podés utilizar "Continuar con Google" de manera inmediata.');
-      }
-      throw err;
     }
+
+    // Puente oficial por servidor hacia Firebase Auth REST API
+    const restData = await callFirebaseRestBridge('signInWithPassword', {
+      email: cleanEmail,
+      password: cleanPass
+    });
+    const restUser = createRestFirebaseUser({
+      uid: restData.uid,
+      email: restData.email,
+      displayName: restData.displayName,
+      photoURL: restData.photoURL,
+      idToken: restData.idToken,
+      refreshToken: restData.refreshToken,
+      expiresAt: Date.now() + Number(restData.expiresIn || 3600) * 1000
+    });
+    currentFirebaseUser = restUser;
+    notifyAuthListeners(restUser);
+    return restUser;
   }
 
-  // Registro de nuevo Dueño con Email y Contraseña
+  // Registro de nuevo Dueño / Comprador con Email y Contraseña (con puente automático por backend)
   async function registerWithEmail(email, password) {
+    const cleanEmail = String(email || '').trim();
+    const cleanPass = String(password || '').trim();
     const auth = await initAuth();
-    if (!auth) throw new Error('No se pudo inicializar Firebase Auth SDK.');
 
-    const { createUserWithEmailAndPassword, updateProfile } = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
+    if (auth) {
+      try {
+        let result;
+        if (authMode === 'modular' && modularAuthMod) {
+          result = await modularAuthMod.createUserWithEmailAndPassword(auth, cleanEmail, cleanPass);
+        } else {
+          result = await auth.createUserWithEmailAndPassword(cleanEmail, cleanPass);
+        }
+        try { sessionStorage.removeItem(REST_SESSION_KEY); } catch (_) {}
+        currentFirebaseUser = result.user;
+        return result.user;
+      } catch (err) {
+        if (!isClientNetworkOrEnvBlock(err)) {
+          console.error('Error Email Register:', err);
+          if (err.code === 'auth/email-already-in-use') {
+            throw new Error('Este correo ya se encuentra registrado. Iniciá sesión o probá con otro correo.');
+          }
+          if (err.code === 'auth/weak-password') {
+            throw new Error('La contraseña debe tener al menos 6 caracteres.');
+          }
+          if (err.code === 'auth/operation-not-allowed') {
+            throw new Error('El proveedor Email/Contraseña requiere activación en Firebase Console.');
+          }
+          throw err;
+        }
+      }
+    }
 
+    const restData = await callFirebaseRestBridge('signUp', {
+      email: cleanEmail,
+      password: cleanPass
+    });
+    const restUser = createRestFirebaseUser({
+      uid: restData.uid,
+      email: restData.email,
+      displayName: restData.displayName,
+      photoURL: restData.photoURL,
+      idToken: restData.idToken,
+      refreshToken: restData.refreshToken,
+      expiresAt: Date.now() + Number(restData.expiresIn || 3600) * 1000
+    });
+    currentFirebaseUser = restUser;
+    notifyAuthListeners(restUser);
+    return restUser;
+  }
+
+  // Actualizar perfil del usuario (compatible con modo modular, compat y sesión REST)
+  async function updateUserProfile(user, profile) {
+    const targetUser = user || currentFirebaseUser;
+    if (!targetUser || !profile) return;
     try {
-      const result = await createUserWithEmailAndPassword(auth, email.trim(), password.trim());
-      currentFirebaseUser = result.user;
-      return result.user;
+      if (authMode === 'modular' && modularAuthMod && !targetUser._isRestSession && typeof modularAuthMod.updateProfile === 'function') {
+        await modularAuthMod.updateProfile(targetUser, profile);
+        return;
+      }
+      if (typeof targetUser.updateProfile === 'function') {
+        await targetUser.updateProfile(profile);
+        return;
+      }
     } catch (err) {
-      console.error('Error Email Register:', err);
-      if (err.code === 'auth/email-already-in-use') {
-        throw new Error('Este correo ya se encuentra registrado. Iniciá sesión o probá con otro correo.');
-      }
-      if (err.code === 'auth/weak-password') {
-        throw new Error('La contraseña debe tener al menos 6 caracteres.');
-      }
-      if (err.code === 'auth/operation-not-allowed') {
-        throw new Error('El proveedor Email/Contraseña requiere activación en Firebase Console. Podés utilizar "Continuar con Google" de manera inmediata.');
-      }
-      throw err;
+      if (!isClientNetworkOrEnvBlock(err)) throw err;
+    }
+
+    if (typeof targetUser.getIdToken === 'function') {
+      const idToken = await targetUser.getIdToken(false);
+      await callFirebaseRestBridge('updateProfile', {
+        idToken,
+        displayName: profile.displayName,
+        photoURL: profile.photoURL
+      });
     }
   }
 
   // Cerrar sesión
   async function signOutUser() {
+    try { sessionStorage.removeItem(REST_SESSION_KEY); } catch (_) {}
     const auth = await initAuth();
     if (auth) {
-      const { signOut } = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
-      await signOut(auth);
+      try {
+        if (authMode === 'modular' && modularAuthMod) {
+          await modularAuthMod.signOut(auth);
+        } else if (typeof auth.signOut === 'function') {
+          await auth.signOut();
+        }
+      } catch (_) {}
     }
     currentFirebaseUser = null;
+    notifyAuthListeners(null);
     sessionStorage.removeItem('capfit_session');
     sessionStorage.removeItem('capfit_role');
     sessionStorage.removeItem('capfit_store_id');
@@ -189,12 +594,23 @@
     }
   }
 
-  // Restablecer contraseña
+  // Restablecer contraseña (con puente automático por backend)
   async function resetPassword(email) {
+    const cleanEmail = String(email || '').trim();
     const auth = await initAuth();
-    if (!auth) throw new Error('No se pudo inicializar Firebase Auth SDK.');
-    const { sendPasswordResetEmail } = await import('https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js');
-    await sendPasswordResetEmail(auth, email.trim());
+    if (auth) {
+      try {
+        if (authMode === 'modular' && modularAuthMod) {
+          await modularAuthMod.sendPasswordResetEmail(auth, cleanEmail);
+        } else {
+          await auth.sendPasswordResetEmail(cleanEmail);
+        }
+        return;
+      } catch (err) {
+        if (!isClientNetworkOrEnvBlock(err)) throw err;
+      }
+    }
+    await callFirebaseRestBridge('sendPasswordResetEmail', { email: cleanEmail });
   }
 
   // Verificar credenciales de Firebase Auth contra el backend de CAPFIT enviando el ID Token firmado (RS256)
@@ -358,6 +774,7 @@
     signInWithGoogle,
     signInWithEmail,
     registerWithEmail,
+    updateUserProfile,
     resetPassword,
     signOutUser,
     verifySessionWithBackend,

@@ -1,0 +1,1210 @@
+/* ══════════════════════════════════════════════════════════════
+   CAPFIT — Virtual Try-On, Camera Pose Guide & AI Quota Badge
+   ══════════════════════════════════════════════════════════════ */
+
+/* ══════════════════════════════════════════════════════════════
+   VIEW 3: VIRTUAL TRY-ON (IMAGE 3)
+   ══════════════════════════════════════════════════════════════ */
+
+.tryon-view-container {
+  max-width: 1240px;
+  margin: 24px auto 80px;
+  padding: 0 24px;
+}
+
+/* TRYON STEP PROGRESS BAR */
+.tryon-steps-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  margin-bottom: 28px;
+  background: var(--white);
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius-full);
+  padding: 12px 28px;
+  width: fit-content;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.tryon-step-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--gray-500);
+}
+
+.tryon-step-item.active {
+  color: var(--black);
+  font-weight: 800;
+}
+
+.tryon-step-item.completed {
+  color: var(--accent-green);
+}
+
+.step-icon-circle {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--bg-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.8rem;
+}
+
+.tryon-step-item.active .step-icon-circle {
+  background: var(--black);
+  color: var(--white);
+}
+
+.tryon-step-item.completed .step-icon-circle {
+  background: var(--accent-green);
+  color: var(--white);
+}
+
+.tryon-step-arrow {
+  color: var(--gray-300);
+}
+
+/* TRYON MAIN GRID */
+.tryon-layout-grid {
+  display: grid;
+  grid-template-columns: 1fr 420px;
+  gap: 36px;
+  align-items: start;
+}
+
+/* TRYON PREVIEW CANVAS CONTAINER */
+.tryon-canvas-card {
+  background: var(--white);
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius-xl);
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  box-shadow: var(--shadow-sm);
+}
+
+.tryon-canvas-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.btn-restart-tryon {
+  background: var(--bg-subtle);
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius-full);
+  padding: 6px 14px;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tryon-top-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.tryon-action-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--gray-200);
+  background: var(--white);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--black);
+}
+
+.tryon-action-icon-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.tryon-viewport {
+  position: relative;
+  width: 100%;
+  max-width: 480px;
+  aspect-ratio: 3 / 4;
+  margin: 0 auto;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: #111111;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tryon-viewport video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 25%;
+}
+
+.tryon-viewport img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* CAMERA VIEWPORT INITIAL PLACEHOLDER */
+.cam-placeholder {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #131722;
+  background-image: radial-gradient(circle at 50% 35%, #1e2435 0%, #0d1017 85%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 24px;
+  color: #ffffff;
+  z-index: 5;
+  box-sizing: border-box;
+}
+
+.placeholder-hero-graphics {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  width: 100%;
+  max-width: 440px;
+  height: 180px;
+}
+
+/* Left Annotation Badge */
+.annotation-badge-left {
+  position: absolute;
+  left: 10px;
+  top: 35%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  color: rgba(255, 255, 255, 0.7);
+  pointer-events: none;
+}
+
+.handwritten-text {
+  font-size: 0.85rem;
+  font-family: 'Playfair Display', Georgia, serif;
+  font-style: italic;
+  transform: rotate(-6deg);
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.curved-arrow-svg {
+  width: 42px;
+  height: 22px;
+  margin-top: -2px;
+  margin-right: 8px;
+  color: rgba(255, 255, 255, 0.5);
+}
+
+/* Center Head Silhouette */
+.center-head-silhouette {
+  position: relative;
+  width: 150px;
+  height: 160px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sparkles-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.head-svg {
+  width: 100%;
+  height: 100%;
+}
+
+/* Right Side Guidelines inside preview */
+.preview-right-tips {
+  position: absolute;
+  right: 10px;
+  top: 18%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.p-tip-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(8px);
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.9);
+  white-space: nowrap;
+}
+
+.p-tip-pill svg {
+  width: 14px;
+  height: 14px;
+  color: rgba(255, 255, 255, 0.85);
+  flex-shrink: 0;
+}
+
+/* Bottom Text inside viewport */
+.placeholder-bottom-text {
+  text-align: center;
+  margin-top: 10px;
+}
+
+.placeholder-bottom-text h4 {
+  font-size: 1.2rem;
+  font-weight: 800;
+  color: #ffffff;
+  letter-spacing: -0.01em;
+  margin-bottom: 4px;
+  line-height: 1.25;
+}
+
+.placeholder-bottom-text .green-text {
+  color: #22c55e;
+}
+
+.placeholder-bottom-text p {
+  font-size: 0.8rem;
+  color: rgba(255, 255, 255, 0.65);
+  font-weight: 400;
+}
+
+/* OVERLAY LOADING SPINNER - WHITE & GREEN AI THEME */
+.tryon-loading-overlay {
+  position: absolute;
+  inset: 0;
+  background: #ffffff;
+  background-image: radial-gradient(circle at 50% 30%, #ecfdf5 0%, #ffffff 75%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 24px;
+  gap: 10px;
+  color: #0f172a;
+  z-index: 20;
+  text-align: center;
+  overflow-y: auto;
+}
+
+.tryon-load-sparkle-box {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #059669;
+  box-shadow: 0 4px 12px rgba(16, 185, 129, 0.15);
+  animation: pulse-glow 2s infinite ease-in-out;
+  flex-shrink: 0;
+}
+
+.tryon-load-sparkle-box svg {
+  width: 22px;
+  height: 22px;
+}
+
+@keyframes pulse-glow {
+  0%, 100% { transform: scale(1); box-shadow: 0 4px 12px rgba(16, 185, 129, 0.15); }
+  50% { transform: scale(1.06); box-shadow: 0 8px 20px rgba(16, 185, 129, 0.28); }
+}
+
+.tryon-load-title {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #0f172a;
+  letter-spacing: -0.01em;
+  margin-top: 2px;
+}
+
+.tryon-load-sub {
+  font-size: 0.78rem;
+  color: #475569;
+  max-width: 320px;
+  line-height: 1.35;
+}
+
+/* Progress bar container */
+.tryon-progress-container {
+  width: 100%;
+  max-width: 310px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 2px;
+}
+
+.tryon-progress-track {
+  flex: 1;
+  height: 8px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+  position: relative;
+}
+
+.tryon-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #10b981, #059669);
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+
+.tryon-progress-pct {
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: #059669;
+  min-width: 36px;
+  text-align: right;
+}
+
+/* Steps Checklist */
+.tryon-steps-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: 280px;
+  margin: 4px 0 6px;
+  text-align: left;
+}
+
+.tryon-check-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.78rem;
+  color: #64748b;
+  font-weight: 500;
+}
+
+.tryon-check-item.done {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.tryon-check-item.active {
+  color: #059669;
+  font-weight: 700;
+}
+
+.chk-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.tryon-check-item.done .chk-icon {
+  background: #10b981;
+  color: #ffffff;
+}
+
+.tryon-check-item.done .chk-icon svg {
+  width: 11px;
+  height: 11px;
+}
+
+.chk-icon .spin-dot {
+  width: 14px;
+  height: 14px;
+  border: 2.5px solid #d1fae5;
+  border-top-color: #059669;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  display: block;
+}
+
+.chk-icon .empty-circle {
+  width: 14px;
+  height: 14px;
+  border: 1.8px solid #cbd5e1;
+  border-radius: 50%;
+  display: block;
+}
+
+
+/* AI Brain Badge */
+.tryon-ai-badge {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 12px;
+  padding: 8px 14px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.74rem;
+  color: #166534;
+  max-width: 320px;
+  line-height: 1.3;
+}
+
+.tryon-ai-badge svg {
+  width: 18px;
+  height: 18px;
+  color: #16a34a;
+  flex-shrink: 0;
+}
+
+/* TIPS CARD UNDER VIEWPORT */
+.tryon-tips-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: var(--radius-lg);
+  padding: 16px 20px;
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tryon-tips-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.tryon-tips-header svg {
+  width: 18px;
+  height: 18px;
+  color: #059669;
+}
+
+.tryon-tips-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+}
+
+.tip-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: #475569;
+  line-height: 1.25;
+}
+
+.tip-icon-box {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #0f172a;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+}
+
+.tip-icon-box svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* CAMERA ACTIONS WRAP */
+.tryon-camera-actions-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+  width: 100%;
+}
+
+.btn-activate-camera-main {
+  width: 100%;
+  background: #0f172a;
+  color: #ffffff;
+  border: none;
+  border-radius: var(--radius-full);
+  padding: 14px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  cursor: pointer;
+  transition: background var(--transition-fast), transform var(--transition-fast);
+}
+
+.btn-activate-camera-main:hover {
+  background: #1e293b;
+  transform: translateY(-1px);
+}
+
+.btn-activate-camera-main svg {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.btn-camera-text-col {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+}
+
+.btn-camera-text-col strong {
+  font-size: 0.88rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+
+.btn-camera-text-col small {
+  font-size: 0.72rem;
+  opacity: 0.8;
+  font-weight: 400;
+}
+
+.actions-divider-o {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin: 2px 0;
+}
+
+.divider-line {
+  flex: 1;
+  height: 1px;
+  background: #e2e8f0;
+}
+
+.divider-text {
+  font-size: 0.72rem;
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.btn-upload-gallery-sec {
+  width: 100%;
+  background: #ffffff;
+  color: #0f172a;
+  border: 1.5px solid #e2e8f0;
+  border-radius: var(--radius-full);
+  padding: 12px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.btn-upload-gallery-sec:hover {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+
+.btn-upload-gallery-sec svg {
+  width: 18px;
+  height: 18px;
+  color: #64748b;
+}
+
+/* FLOATING CONTROLS AT BOTTOM OF VIEWPORT */
+.tryon-floating-controls {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(15, 15, 17, 0.82);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: var(--radius-full);
+  padding: 6px 16px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  color: var(--white);
+  z-index: 10;
+}
+
+.ctrl-btn {
+  background: none;
+  border: none;
+  color: var(--white);
+  cursor: pointer;
+  font-size: 0.78rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  opacity: 0.85;
+  transition: opacity var(--transition-fast);
+}
+
+.ctrl-btn:hover {
+  opacity: 1;
+}
+
+.ctrl-divider {
+  width: 1px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.tryon-success-banner {
+  background: var(--accent-green-bg);
+  border: 1px solid #a7f3d0;
+  border-radius: var(--radius-lg);
+  padding: 14px 18px;
+  font-size: 0.82rem;
+  color: #065f46;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* TRYON RIGHT SIDEBAR */
+.tryon-sidebar-card {
+  background: var(--white);
+  border: 1px solid var(--gray-200);
+  border-radius: var(--radius-xl);
+  padding: 32px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  box-shadow: var(--shadow-sm);
+}
+
+.btn-back-catalog {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--gray-700);
+  text-decoration: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tryon-sidebar-preview-row {
+  display: flex;
+  gap: 20px;
+  align-items: center;
+}
+
+.tryon-mini-cap-img {
+  width: 110px;
+  height: 110px;
+  border-radius: var(--radius-md);
+  object-fit: cover;
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
+.tryon-item-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tryon-item-title {
+  font-size: 1.4rem;
+  font-weight: 800;
+}
+
+.tryon-item-rating {
+  font-size: 0.82rem;
+  color: var(--gray-700);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tryon-item-price {
+  font-size: 1.3rem;
+  font-weight: 800;
+  color: var(--black);
+}
+
+.tryon-attributes-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  border-top: 1px solid var(--gray-200);
+  border-bottom: 1px solid var(--gray-200);
+  padding: 16px 0;
+}
+
+.attr-item {
+  font-size: 0.82rem;
+  color: var(--gray-700);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tryon-color-section h5 {
+  font-size: 0.82rem;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.btn-add-cart-large {
+  width: 100%;
+  background: var(--black);
+  color: var(--white);
+  border: none;
+  border-radius: var(--radius-full);
+  padding: 16px;
+  font-family: var(--font-sans);
+  font-size: 0.92rem;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  transition: background var(--transition-fast);
+}
+
+.btn-add-cart-large:hover {
+  background: var(--black-hover);
+}
+
+.tryon-secondary-btns-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.btn-tryon-sec {
+  background: var(--white);
+  border: 1px solid var(--gray-300);
+  border-radius: var(--radius-full);
+  padding: 12px;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.btn-tryon-sec:hover {
+  background: var(--bg-subtle);
+  border-color: var(--black);
+}
+
+
+
+/* ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   CÁMARA: GUÍA DE POSE, CUENTA REGRESIVA Y MARCA DE AGUA
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ */
+
+/* Visual Pose Guide Overlay */
+.camera-guide-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.camera-guide-svg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.guide-tag-pill {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #ffffff;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  white-space: nowrap;
+}
+
+.guide-tag-pill svg {
+  color: #22c55e;
+}
+
+/* Floating Live Camera Tools & Status */
+.cam-live-tools {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 20;
+  display: flex;
+  gap: 6px;
+  max-width: 52%;
+}
+
+#face-status {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 20;
+  max-width: 46%;
+  box-sizing: border-box;
+}
+
+@media (max-width: 580px) {
+  .cam-live-tools {
+    top: 10px;
+    right: 10px;
+    bottom: auto;
+    gap: 4px;
+    max-width: 52%;
+  }
+
+  #face-status {
+    top: 10px;
+    left: 10px;
+    max-width: 46%;
+    padding: 5px 9px !important;
+    font-size: 0.72rem !important;
+  }
+
+  .cam-live-btn {
+    padding: 5px 8px !important;
+    font-size: 0.70rem !important;
+    gap: 4px !important;
+  }
+}
+
+.cam-live-btn {
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #ffffff;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.2s ease;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+
+.cam-live-btn:hover {
+  background: rgba(15, 23, 42, 0.95);
+  border-color: #10b981;
+}
+
+.cam-live-btn.active {
+  border-color: #10b981;
+  color: #10b981;
+}
+
+/* Countdown Overlay */
+.countdown-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.2);
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+.countdown-card {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  color: #ffffff;
+}
+
+.countdown-number {
+  font-size: 5rem;
+  font-weight: 900;
+  color: #10b981;
+  text-shadow: 0 0 30px rgba(16, 185, 129, 0.6);
+  line-height: 1;
+}
+
+.countdown-number.pulse-anim {
+  animation: countdownPulse 0.8s ease-out;
+}
+
+@keyframes countdownPulse {
+  0% { transform: scale(1.4); opacity: 0.5; }
+  50% { transform: scale(1); opacity: 1; }
+  100% { transform: scale(0.95); }
+}
+
+.countdown-label {
+  font-size: 1rem;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.btn-cancel-countdown {
+  background: rgba(255, 255, 255, 0.15);
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  color: #ffffff;
+  padding: 6px 18px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 8px;
+  transition: all 0.2s ease;
+}
+
+.btn-cancel-countdown:hover {
+  background: rgba(239, 68, 68, 0.8);
+  border-color: #ef4444;
+}
+
+/* AI Result Actions & Direct Purchase Card */
+.tryon-result-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  margin-top: 16px;
+}
+
+.tryon-buy-now-card {
+  background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 16px;
+  padding: 16px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  flex-wrap: wrap;
+}
+
+.buy-now-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.buy-now-badge {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #10b981;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.buy-now-cap-name {
+  font-size: 1rem;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.btn-buy-now-direct {
+  background: #10b981;
+  color: #ffffff;
+  border: none;
+  padding: 12px 22px;
+  border-radius: 999px;
+  font-size: 0.9rem;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  box-shadow: 0 4px 14px rgba(16, 185, 129, 0.35);
+  transition: all 0.2s ease;
+  white-space: nowrap;
+}
+
+.btn-buy-now-direct:hover {
+  background: #059669;
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(16, 185, 129, 0.45);
+}
+
+.btn-download-watermark {
+  background: #ffffff;
+  border: 1px solid var(--gray-300);
+  color: #0f172a;
+  padding: 12px 20px;
+  border-radius: 14px;
+  font-size: 0.88rem;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+  transition: all 0.2s ease;
+}
+
+.btn-download-watermark:hover {
+  background: #f8fafc;
+  border-color: #0f172a;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
+
+/* AI QUOTA BANNER IN TRY-ON VIEW */
+.tryon-quota-badge {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  margin-bottom: 16px;
+  font-size: 0.84rem;
+  transition: all 0.2s ease;
+}
+
+.tryon-quota-badge.normal {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  color: #166534;
+}
+
+.tryon-quota-badge.exhausted {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.quota-badge-icon {
+  font-size: 1.25rem;
+  flex-shrink: 0;
+}
+
+.quota-badge-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.quota-badge-info strong {
+  font-weight: 700;
+}
+
+.quota-badge-plan {
+  background: rgba(0, 0, 0, 0.06);
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+
+/* ── RESPONSIVE TRY-ON ── */
+@media (max-width: 1100px) {
+  .tryon-layout-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .tryon-view-container {
+    padding: 0 16px;
+    margin: 20px auto 48px;
+  }
+  .tryon-steps-header {
+    width: 100%;
+    max-width: 100%;
+    border-radius: var(--radius-md);
+    padding: 8px;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
+    margin-bottom: 20px;
+  }
+  .tryon-step-arrow {
+    display: none;
+  }
+  .tryon-step-item {
+    font-size: 0.65rem;
+    justify-content: center;
+    text-align: center;
+    padding: 4px;
+  }
+
+  .tryon-canvas-card,
+  .tryon-sidebar-card {
+    padding: 16px;
+  }
+  .tryon-floating-controls {
+    width: 92%;
+    padding: 4px 10px;
+    gap: 6px;
+    justify-content: space-around;
+  }
+  .ctrl-btn {
+    font-size: 0.68rem;
+  }
+
+}

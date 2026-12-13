@@ -8,7 +8,7 @@
     "test": "node tests/domains-and-landing.test.js && node tests/security.test.js && node tests/phase0-infrastructure.test.js && node tests/phase1-mp-multitenant.test.js",
     "test:rules": "node scripts/test-rules.js",
     "build": "echo 'Build complete'",
-    "lint": "node -c server.js && node -c src/auth-guard.js && node -c src/firebase-db.js && node -c src/store-manager.js && node -c src/mercadopago-store-payments.js && node -c api/serverless.js"
+    "lint": "for f in server.js api/serverless.js src/*.js src/tenants/*.js src/http/*.js src/services/*.js src/routes/*.js js/ui-feedback.js js/ui.js js/pages.js js/admin/*.js js/customer/*.js js/suscripcion/*.js; do node -c \"$f\" || exit 1; done"
   },
   "dependencies": {
     "@gradio/client": "^2.2.1",

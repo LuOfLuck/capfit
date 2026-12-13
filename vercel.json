@@ -9,6 +9,7 @@
       }
     },
     { "src": "index.html", "use": "@vercel/static" },
+    { "src": "admin.html", "use": "@vercel/static" },
     { "src": "landing/**", "use": "@vercel/static" },
     { "src": "css/**", "use": "@vercel/static" },
     { "src": "js/**", "use": "@vercel/static" },
@@ -42,6 +43,17 @@
       "has": [{ "type": "host", "value": "www.capfit.store" }],
       "dest": "/landing/index.html"
     },
+    {
+      "src": "^/((?!api/|landing/|assets/|css/|js/|favicon\\.ico).*)?$",
+      "has": [{ "type": "host", "value": "admin.capfit.store" }],
+      "dest": "/admin.html"
+    },
+    {
+      "src": "^/((?!api/|landing/|assets/|css/|js/|favicon\\.ico).*)?$",
+      "has": [{ "type": "host", "value": "account.capfit.store" }],
+      "dest": "/admin.html"
+    },
+    { "src": "^/(admin|account|suscripcion|suscripciones)/?$", "dest": "/admin.html" },
     { "handle": "filesystem" },
     { "src": "/(.*)", "dest": "/index.html" }
   ]

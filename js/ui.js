@@ -1,152 +1,6 @@
 // ── CAPFIT Main UI & View Router ──
 
 (() => {
-  // Toast notification helper
-  window.showToast = function(msg) {
-    let toast = document.getElementById('toast-notification');
-    if (!toast) {
-      toast = document.createElement('div');
-      toast.id = 'toast-notification';
-      toast.className = 'toast-msg';
-      document.body.appendChild(toast);
-    }
-    toast.textContent = msg;
-    toast.classList.add('show');
-    setTimeout(() => {
-      toast.classList.remove('show');
-    }, 2800);
-  };
-
-  // Custom Modal Helper
-  window.showCustomModal = function(options = {}) {
-    const {
-      title = 'Atención',
-      message = '',
-      icon = 'warning',
-      buttonText = 'Entendido',
-      onClose = null
-    } = typeof options === 'string' ? { message: options } : options;
-
-    const existing = document.getElementById('custom-app-modal');
-    if (existing) existing.remove();
-
-    let iconSvg = '';
-    let bgColor = '#fff7ed';
-    let strokeColor = '#f59e0b';
-
-    if (icon === 'camera' || icon === 'face') {
-      bgColor = '#fef2f2';
-      strokeColor = '#ef4444';
-      iconSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="${strokeColor}" stroke-width="2" style="width:28px;height:28px"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`;
-    } else if (icon === 'info') {
-      bgColor = '#eff6ff';
-      strokeColor = '#3b82f6';
-      iconSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="${strokeColor}" stroke-width="2" style="width:28px;height:28px"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
-    } else {
-      bgColor = '#fff7ed';
-      strokeColor = '#f59e0b';
-      iconSvg = `<svg viewBox="0 0 24 24" fill="none" stroke="${strokeColor}" stroke-width="2" style="width:28px;height:28px"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
-    }
-
-    const backdrop = document.createElement('div');
-    backdrop.id = 'custom-app-modal';
-    backdrop.className = 'mp-modal-backdrop';
-    backdrop.style.zIndex = '10000';
-
-    backdrop.innerHTML = `
-      <div class="custom-modal-card" style="
-        background:#ffffff;
-        border-radius:24px;
-        padding:26px 22px;
-        width:100%;
-        max-width:390px;
-        text-align:center;
-        box-shadow:0 25px 50px -12px rgba(15, 23, 42, 0.35);
-        border:1px solid #f1f5f9;
-        animation: mpSlideUp 0.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-      ">
-        <div style="
-          width:56px;
-          height:56px;
-          border-radius:50%;
-          background:${bgColor};
-          display:flex;
-          align-items:center;
-          justify-content:center;
-          margin:0 auto 16px auto;
-        ">
-          ${iconSvg}
-        </div>
-        <h3 style="font-size:1.15rem;font-weight:800;color:#0f172a;margin-bottom:8px;line-height:1.3">${title}</h3>
-        <p style="font-size:0.9rem;color:#475569;line-height:1.55;margin-bottom:22px;white-space:pre-line">${message}</p>
-        <button id="btn-close-custom-modal" style="
-          width:100%;
-          padding:12px 16px;
-          background:#0f172a;
-          color:#ffffff;
-          border:none;
-          border-radius:14px;
-          font-weight:700;
-          font-size:0.92rem;
-          cursor:pointer;
-          box-shadow:0 4px 12px rgba(15,23,42,0.15);
-          transition:transform 0.15s ease, background 0.15s ease;
-        ">${buttonText}</button>
-      </div>
-    `;
-
-    document.body.appendChild(backdrop);
-
-    const closeBtn = backdrop.querySelector('#btn-close-custom-modal');
-    const closeModal = () => {
-      backdrop.remove();
-      if (typeof onClose === 'function') onClose();
-    };
-
-    closeBtn.addEventListener('click', closeModal);
-    backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) closeModal();
-    });
-
-    const handleEsc = (e) => {
-      if (e.key === 'Escape') {
-        closeModal();
-        document.removeEventListener('keydown', handleEsc);
-      }
-    };
-    document.addEventListener('keydown', handleEsc);
-  };
-
-  // Override window.alert with custom modal
-  window.alert = function(msg) {
-    let title = 'Atención';
-    let icon = 'warning';
-    let cleanMsg = String(msg || '');
-
-    if (cleanMsg.includes('⚠️')) {
-      cleanMsg = cleanMsg.replace(/⚠️/g, '').trim();
-    }
-
-    const lower = cleanMsg.toLowerCase();
-    if (lower.includes('rostro')) {
-      title = 'Detección de rostro';
-      icon = 'face';
-    } else if (lower.includes('cámara')) {
-      title = 'Acceso a cámara';
-      icon = 'camera';
-    } else if (lower.includes('gorra') || lower.includes('catálogo')) {
-      title = 'Probar Gorra';
-      icon = 'info';
-    }
-
-    window.showCustomModal({
-      title,
-      message: cleanMsg,
-      icon,
-      buttonText: 'Entendido'
-    });
-  };
-
   // Detección de dominio de administración (admin.capfit.store)
   function isAdminPortalDomain() {
     const host = (window.location.hostname || '').toLowerCase();
@@ -164,25 +18,53 @@
   }
   window.isAdminPortalDomain = isAdminPortalDomain;
 
+  // Navegación unificada hacia el panel independiente admin.html
+  window.goToAdminPage = function(opts = {}) {
+    const host = (window.location.hostname || '').toLowerCase();
+    const isCapfitDomain = host.endsWith('capfit.store');
+    const isAdminDomain = host === 'admin.capfit.store' || host.startsWith('admin.') || host === 'account.capfit.store' || host.startsWith('account.');
+    const base = window.__CAPFIT_BASE_PATH__ || '';
+
+    const currentParams = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams();
+
+    const explicitStore = opts.store || currentParams.get('store') || currentParams.get('tienda');
+    const activeStore = explicitStore || (window.Store && typeof window.Store.getCurrentStoreId === 'function' ? window.Store.getCurrentStoreId() : '');
+    if (activeStore && activeStore !== 'principal' && activeStore !== 'capfit' && activeStore !== 'admin_portal' && activeStore !== 'admin') {
+      params.set('store', activeStore);
+    }
+
+    if (currentParams.get('mp_oauth')) {
+      params.set('mp_oauth', currentParams.get('mp_oauth'));
+      if (currentParams.get('mp_oauth_msg')) {
+        params.set('mp_oauth_msg', currentParams.get('mp_oauth_msg'));
+      }
+    }
+
+    if (opts.tab) params.set('tab', opts.tab);
+    if (opts.section) params.set('section', opts.section);
+
+    const query = params.toString();
+    const hash = opts.hash ? (opts.hash.startsWith('#') ? opts.hash : `#${opts.hash}`) : '';
+
+    if (isCapfitDomain && !isAdminDomain) {
+      window.location.href = `https://admin.capfit.store/${query ? `?${query}` : ''}${hash}`;
+      return;
+    }
+
+    window.location.href = `${base}/admin${query ? `?${query}` : ''}${hash}`;
+  };
+
   // View Navigation Router
   window.navigateToView = function(viewName) {
     let cleanName = (viewName || '').trim().replace(/^#\/?|^[/\\]+/, '');
     if (!cleanName) cleanName = 'inicio';
     if (cleanName === 'account' || cleanName === 'portal-duenos') cleanName = 'admin';
 
-    const host = (window.location.hostname || '').toLowerCase();
-    const isCapfitDomain = host.endsWith('capfit.store');
-    const isAdminDomain = host === 'admin.capfit.store' || host.startsWith('admin.');
-
-    // Redirección hacia admin.capfit.store desde cualquier tienda pública
-    if (cleanName === 'admin' && isCapfitDomain && !isAdminDomain) {
-      window.location.href = 'https://admin.capfit.store/';
+    // Redirección al panel de administración independiente (admin.html)
+    if (cleanName === 'admin') {
+      window.goToAdminPage();
       return;
-    }
-
-    // Si estamos en el subdominio admin.capfit.store, aplicar clase visual sin bloquear navegación a suscripciones u otras vistas
-    if (isAdminPortalDomain()) {
-      document.body.classList.add('is-admin-domain');
     }
 
     const views = document.querySelectorAll('.app-view');
@@ -198,14 +80,14 @@
     if (cleanName === 'politica-de-privacidad') cleanName = 'privacidad';
     if (cleanName === 'suscripciones' || cleanName === 'planes' || cleanName === 'pricing') cleanName = 'suscripcion';
 
-    // El panel de suscripciones es exclusivo para administradores y dueños de tienda autenticados
+    // El panel de suscripciones vive en admin.html y es exclusivo para administradores y dueños autenticados
     if (cleanName === 'suscripcion') {
-      const isAuthAdmin = (window.AdminPanel && typeof window.AdminPanel.isLoggedIn === 'function')
-        ? window.AdminPanel.isLoggedIn()
-        : !!(sessionStorage.getItem('capfit_admin_auth_token') || sessionStorage.getItem('capfit_session'));
-      if (!isAuthAdmin) {
-        cleanName = 'inicio';
+      const isAuthAdmin = Boolean(sessionStorage.getItem('capfit_admin_auth_token') || sessionStorage.getItem('capfit_session'));
+      if (isAuthAdmin) {
+        window.goToAdminPage({ hash: '#suscripcion' });
+        return;
       }
+      cleanName = 'inicio';
     }
 
     let target = document.getElementById(`view-${cleanName}`);
@@ -235,7 +117,7 @@
     document.querySelectorAll('.nav-links a').forEach(a => {
       a.classList.remove('active');
       const href = a.getAttribute('href') || '';
-      if (href === `#${cleanName}` || href === `/${cleanName}` || (cleanName === 'admin' && (href === '#account' || href === '/account'))) {
+      if (href === `#${cleanName}` || href === `/${cleanName}`) {
         a.classList.add('active');
       }
     });
@@ -245,30 +127,18 @@
       renderCartView();
     } else if (cleanName === 'probador') {
       updateTryOnViewUI();
-    } else if (cleanName === 'admin') {
-      if (window.AdminPanel) window.AdminPanel.init();
     } else if (cleanName === 'sobre-nosotros') {
       if (window.SobreNosotros) window.SobreNosotros.render();
-    } else if (cleanName === 'suscripcion') {
-      if (window.SuscripcionManager) window.SuscripcionManager.render();
     }
   };
 
   // Enlace del footer o accesos administrativos
   window.handleAdminLink = function(e) {
-    const host = (window.location.hostname || '').toLowerCase();
-    const isCapfitDomain = host.endsWith('capfit.store');
-    const isAdminDomain = host === 'admin.capfit.store' || host.startsWith('admin.');
-
-    if (isCapfitDomain && !isAdminDomain) {
-      window.location.href = 'https://admin.capfit.store/';
-      return false;
-    }
-
     if (e && typeof e.preventDefault === 'function') {
       e.preventDefault();
     }
-    window.navigateToView('admin');
+    window.goToAdminPage();
+    return false;
   };
 
   // Navegación directa para seleccionar gorras en el catálogo
@@ -477,53 +347,46 @@
   function handleRoute() {
     const rawPath = window.location.pathname.replace(/^\/+|\/+$/g, '');
     const hash = window.location.hash.replace('#', '').trim();
-    const host = (window.location.hostname || '').toLowerCase();
-    const search = window.location.search || '';
-    const isCapfitDomain = host.endsWith('capfit.store');
-    const isAdminDomain = host === 'admin.capfit.store' || host.startsWith('admin.');
+    const params = new URLSearchParams(window.location.search);
 
-    let viewName = 'inicio';
-
-    // Detección de admin.capfit.store: por defecto abre 'admin', pero respeta #suscripcion u otras vistas si se navega explícitamente
-    if (isAdminPortalDomain()) {
-      document.body.classList.add('is-admin-domain');
-      viewName = hash ? hash : 'admin';
-    } else {
-      document.body.classList.remove('is-admin-domain');
-      if (hash) {
-        viewName = hash;
-      } else if (rawPath) {
-        if (rawPath === '404' || rawPath === '404.html') {
-          viewName = '404';
-        } else if ([
-          'inicio', 'probador', 'carrito', 'admin', 'account', 'app', 'shop', 'shpo', 'blog',
-          'faq', 'preguntas-frecuentes', 'envios', 'envios-y-entregas',
-          'cambios', 'cambios-y-devoluciones', 'contacto',
-          'sobre-nosotros', 'terminos', 'terminos-y-condiciones',
-          'privacidad', 'politica-de-privacidad',
-          'suscripcion', 'suscripciones', 'planes'
-        ].includes(rawPath)) {
-          let mapped = rawPath;
-          if (mapped === 'account') mapped = 'admin';
-          else if (mapped === 'app') mapped = 'probador';
-          else if (mapped === 'shop' || mapped === 'shpo') mapped = 'inicio';
-          else if (mapped === 'blog') mapped = 'sobre-nosotros';
-          else if (mapped === 'preguntas-frecuentes') mapped = 'faq';
-          else if (mapped === 'envios-y-entregas') mapped = 'envios';
-          else if (mapped === 'cambios-y-devoluciones') mapped = 'cambios';
-          else if (mapped === 'terminos-y-condiciones') mapped = 'terminos';
-          else if (mapped === 'politica-de-privacidad') mapped = 'privacidad';
-          else if (mapped === 'suscripciones' || mapped === 'planes') mapped = 'suscripcion';
-          viewName = mapped;
-        } else if (!rawPath.includes('.')) {
-          viewName = '404';
-        }
-      }
+    // Redirigir callbacks OAuth heredados (?mp_oauth=...) o acceso desde dominio admin hacia admin.html
+    if (isAdminPortalDomain() || params.has('mp_oauth')) {
+      const targetHash = (hash === 'suscripcion' || hash === 'suscripciones' || hash === 'planes' || hash === 'pricing') ? '#suscripcion' : '';
+      window.goToAdminPage({ hash: targetHash });
+      return;
     }
 
-    if (viewName === 'admin' && isCapfitDomain && !isAdminDomain) {
-      window.location.href = 'https://admin.capfit.store/';
-      return;
+    document.body.classList.remove('is-admin-domain');
+    let viewName = 'inicio';
+
+    if (hash) {
+      viewName = hash;
+    } else if (rawPath) {
+      if (rawPath === '404' || rawPath === '404.html') {
+        viewName = '404';
+      } else if ([
+        'inicio', 'probador', 'carrito', 'admin', 'account', 'app', 'shop', 'shpo', 'blog',
+        'faq', 'preguntas-frecuentes', 'envios', 'envios-y-entregas',
+        'cambios', 'cambios-y-devoluciones', 'contacto',
+        'sobre-nosotros', 'terminos', 'terminos-y-condiciones',
+        'privacidad', 'politica-de-privacidad',
+        'suscripcion', 'suscripciones', 'planes'
+      ].includes(rawPath)) {
+        let mapped = rawPath;
+        if (mapped === 'account') mapped = 'admin';
+        else if (mapped === 'app') mapped = 'probador';
+        else if (mapped === 'shop' || mapped === 'shpo') mapped = 'inicio';
+        else if (mapped === 'blog') mapped = 'sobre-nosotros';
+        else if (mapped === 'preguntas-frecuentes') mapped = 'faq';
+        else if (mapped === 'envios-y-entregas') mapped = 'envios';
+        else if (mapped === 'cambios-y-devoluciones') mapped = 'cambios';
+        else if (mapped === 'terminos-y-condiciones') mapped = 'terminos';
+        else if (mapped === 'politica-de-privacidad') mapped = 'privacidad';
+        else if (mapped === 'suscripciones' || mapped === 'planes') mapped = 'suscripcion';
+        viewName = mapped;
+      } else if (!rawPath.includes('.')) {
+        viewName = '404';
+      }
     }
 
     window.navigateToView(viewName);
