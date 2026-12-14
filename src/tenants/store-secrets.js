@@ -1,14 +1,14 @@
 /**
  * CAPFIT — Verificación y Persistencia Cifrada de Secretos por Tienda (`store_secrets/{storeId}`)
+ * Opera a través de FirebaseDb (Admin SDK primario) y soporta re-cifrado automático dual-key.
  */
 
 const FirebaseDb = require('../firebase-db');
-const { db } = FirebaseDb;
-const { doc, getDoc, setDoc, serverTimestamp } = require('firebase/firestore');
 const { storeSecretsCache } = require('./store-cache');
 const {
+  hasDedicatedEncryptionKey,
   encryptStoreCredentials,
-  decryptStoreCredentials,
+  decryptStoreCredentialsDetailed,
   hashStorePassword,
   verifyStorePassword
 } = require('./store-crypto');
@@ -40,13 +40,11 @@ async function verifyStoreCredentials(storeId, username, password) {
   }
 
   try {
-    const secretRef = doc(db, 'store_secrets', storeId);
-    const secretSnap = await getDoc(secretRef);
-    if (!secretSnap.exists()) {
+    const secret = await FirebaseDb.getStoreSecret(storeId);
+    if (!secret) {
       return { valid: false, reason: 'No existen credenciales configuradas para esta tienda' };
     }
 
-    const secret = secretSnap.data();
     const usernameMatches = !username || !secret.adminUsername || secret.adminUsername.toLowerCase() === username.toLowerCase();
     const passwordMatches = Boolean(secret.adminPassword && verifyStorePassword(password, secret.adminPassword));
 
@@ -54,7 +52,9 @@ async function verifyStoreCredentials(storeId, username, password) {
       const hashed = hashStorePassword(password);
       storeSecretsCache.set(storeId, { ...secret, storeId, adminPassword: hashed });
       if (!String(secret.adminPassword).startsWith('scrypt_v1:')) {
-        setDoc(secretRef, { adminPassword: hashed, updatedAt: serverTimestamp() }, { merge: true }).catch(() => {});
+        FirebaseDb.saveStoreSecret(storeId, {
+          adminPassword: hashed
+        }).catch(() => {});
       }
       return { valid: true, role: 'tenant_admin', storeId };
     }
@@ -66,8 +66,10 @@ async function verifyStoreCredentials(storeId, username, password) {
 }
 
 /**
- * Gestión cifrada (AES-256-GCM) de credenciales de pasarela de pago por tienda en store_secrets/{storeId}
+ * Gestión cifrada (AES-256-GCM) de credenciales de pasarela de pago por tienda en store_secrets/{storeId}.
  * Consulta siempre Firestore como fuente de verdad para consistencia entre instancias Serverless.
+ * Si el secreto estaba cifrado con una clave legacy y ya existe MP_TOKEN_ENCRYPTION_KEY,
+ * re-cifra y migra el documento en Firestore automáticamente sin downtime (SEC-04).
  */
 async function getStorePaymentCredentials(storeId) {
   if (!storeId) return null;
@@ -85,7 +87,29 @@ async function getStorePaymentCredentials(storeId) {
   }
 
   storeSecretsCache.set(cleanId, { ...(storeSecretsCache.get(cleanId) || {}), ...secretDoc });
-  return decryptStoreCredentials(secretDoc.mpEncryptedCredentials);
+  const { data, usedLegacyKey } = decryptStoreCredentialsDetailed(secretDoc.mpEncryptedCredentials, true);
+
+  if (data && usedLegacyKey && hasDedicatedEncryptionKey()) {
+    try {
+      const reEncrypted = encryptStoreCredentials(data);
+      const migratedAt = new Date().toISOString();
+      storeSecretsCache.set(cleanId, {
+        ...(storeSecretsCache.get(cleanId) || {}),
+        mpEncryptedCredentials: reEncrypted,
+        mpUpdatedAt: migratedAt
+      });
+      await FirebaseDb.saveStoreSecret(cleanId, {
+        mpEncryptedCredentials: reEncrypted,
+        mpUpdatedAt: migratedAt,
+        mpKeyMigratedAt: migratedAt
+      });
+      console.log(`🔐 [StoreSecrets] Credenciales MP de "${cleanId}" migradas automáticamente a MP_TOKEN_ENCRYPTION_KEY.`);
+    } catch (err) {
+      console.warn(`[StoreSecrets] No se pudo completar re-cifrado automático para "${cleanId}":`, err.message);
+    }
+  }
+
+  return data;
 }
 
 async function saveStorePaymentCredentials(storeId, credentialsObj) {

@@ -36,8 +36,18 @@ const MercadoPagoGateway = (() => {
   function getOrderData() {
     const items = window.Cart ? window.Cart.getItems() : [];
     const subtotal = window.Cart ? window.Cart.getSubtotal() : 0;
-    const isFreeShipping = window.Cart ? window.Cart.getFreeShippingRemaining() === 0 : true;
-    const shipping = isFreeShipping ? 0 : 3500;
+    const storeCfg = _activeStore && _activeStore.shippingConfig;
+    const cartCfg = window.Cart && typeof window.Cart.getShippingConfig === 'function'
+      ? window.Cart.getShippingConfig()
+      : { freeShippingThreshold: 40000, standardCost: 3500 };
+    const threshold = storeCfg && Number.isFinite(Number(storeCfg.freeShippingThreshold))
+      ? Number(storeCfg.freeShippingThreshold)
+      : cartCfg.freeShippingThreshold;
+    const standardCost = storeCfg && Number.isFinite(Number(storeCfg.standardCost))
+      ? Number(storeCfg.standardCost)
+      : cartCfg.standardCost;
+    const isFreeShipping = subtotal >= threshold;
+    const shipping = subtotal <= 0 || isFreeShipping ? 0 : standardCost;
     const total = subtotal + shipping;
     return { items, subtotal, shipping, total, isFreeShipping };
   }
@@ -200,33 +210,6 @@ const MercadoPagoGateway = (() => {
             <p class="mp-process-sub" id="mp-processing-sub">Validando stock y conectando con la cuenta del vendedor.</p>
           </div>
 
-          <!-- Paso 2.5: Entorno Sandbox de Prueba de Checkout Pro (solo cuando el vendedor usa token TEST-SANDBOX) -->
-          <div class="mp-modal-body" id="mp-step-sandbox-simulator" style="display:none;padding:22px">
-            <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:16px;margin-bottom:18px">
-              <div style="font-size:0.75rem;color:#1d4ed8;font-weight:700;margin-bottom:4px">
-                MODO PRUEBA MULTI-TENANT · MERCADO PAGO CHECKOUT PRO
-              </div>
-              <h4 style="margin:0 0 6px;color:#1e3a8a;font-size:1.02rem;font-weight:800" id="mp-sandbox-seller-title">
-                Pasarela de prueba del vendedor
-              </h4>
-              <p style="margin:0;color:#1e40af;font-size:0.84rem;line-height:1.45">
-                Orden creada como <strong>Pendiente</strong> en el servidor con referencia externa única. Elegí el resultado del pago en Checkout Pro para disparar la confirmación por Webhook:
-              </p>
-            </div>
-
-            <div style="display:grid;gap:10px">
-              <button type="button" class="mp-submit-btn" style="background:#16a34a" onclick="MercadoPagoGateway.simulateSandboxReturn('approved')">
-                <span>Simular Pago Aprobado en Checkout Pro</span>
-              </button>
-              <button type="button" class="mp-submit-btn" style="background:#d97706" onclick="MercadoPagoGateway.simulateSandboxReturn('pending')">
-                <span>Simular Pago Pendiente (Efectivo / Rapipago)</span>
-              </button>
-              <button type="button" class="mp-submit-btn" style="background:#dc2626" onclick="MercadoPagoGateway.simulateSandboxReturn('rejected')">
-                <span>Simular Pago Rechazado (Restaura Stock)</span>
-              </button>
-            </div>
-          </div>
-
           <!-- Paso 3: Comprobante de Retorno (Aprobado / Pendiente / Rechazado) -->
           <div class="mp-modal-body mp-center-state" id="mp-step-receipt" style="display:none;">
             <div class="mp-success-check" id="mp-receipt-icon-wrap">
@@ -286,7 +269,6 @@ const MercadoPagoGateway = (() => {
       'mp-step-not-connected',
       'mp-step-shipping',
       'mp-step-processing',
-      'mp-step-sandbox-simulator',
       'mp-step-receipt'
     ];
     steps.forEach((id) => {
@@ -356,7 +338,7 @@ const MercadoPagoGateway = (() => {
         ? 'El pago se acreditó directamente en la cuenta de Mercado Pago de la tienda.'
         : (isPending
             ? 'Tu orden quedó registrada como Pendiente. Apenas Mercado Pago confirme el pago, actualizaremos el estado automáticamente.'
-            : 'El pago fue rechazado o cancelado en Mercado Pago. El stock fue liberado.');
+            : 'El pago fue rechazado o cancelado en Mercado Pago. No se realizó ningún cargo.');
     }
     if (iconWrap) {
       iconWrap.style.background = isApproved ? '#dcfce7' : (isPending ? '#fef3c7' : '#fee2e2');
@@ -387,9 +369,9 @@ const MercadoPagoGateway = (() => {
 
   return {
     async open() {
-      const { items, shipping, total } = getOrderData();
+      const initialData = getOrderData();
 
-      if (!items || items.length === 0) {
+      if (!initialData.items || initialData.items.length === 0) {
         if (window.showToast) window.showToast('Tu carrito está vacío');
         return;
       }
@@ -403,6 +385,10 @@ const MercadoPagoGateway = (() => {
       const procSub = document.getElementById('mp-processing-sub');
       if (procTitle) procTitle.textContent = 'Verificando tienda y pasarela...';
       if (procSub) procSub.textContent = 'Comprobando conexión con Mercado Pago.';
+
+      // Consultar estado actualizado (incluyendo shippingConfig real) en el backend antes de mostrar montos
+      const store = await fetchFreshStoreStatus();
+      const { items, shipping, total } = getOrderData();
 
       // Actualizar resumen del carrito en el encabezado del modal
       const firstItem = items[0];
@@ -439,8 +425,6 @@ const MercadoPagoGateway = (() => {
         `).join('');
       }
 
-      // Consultar estado actualizado de la tienda en el backend
-      const store = await fetchFreshStoreStatus();
       const storeTitleEl = document.getElementById('mp-checkout-store-title');
       if (storeTitleEl) {
         storeTitleEl.textContent = (store && store.name) ? store.name.toUpperCase() : 'CAPFIT';
@@ -571,53 +555,18 @@ const MercadoPagoGateway = (() => {
 
         _lastCreatedOrder = data.order;
 
-        // Si es una preferencia real de Mercado Pago (https://www.mercadopago...), redirigir a Checkout Pro
+        // Redirigir siempre a Checkout Pro oficial de Mercado Pago (sin simuladores falsos)
         const targetUrl = data.initPoint || data.sandboxInitPoint;
-        if (targetUrl && !targetUrl.includes('mp_sandbox_checkout=1')) {
-          window.location.href = targetUrl;
-          return;
+        if (!targetUrl) {
+          throw new Error('Mercado Pago no devolvió una URL de Checkout Pro válida.');
         }
-
-        // Si la tienda está usando un token Sandbox local (TEST-SANDBOX-...), mostrar el simulador de retorno de Checkout Pro
-        const sellerTitle = document.getElementById('mp-sandbox-seller-title');
-        if (sellerTitle) {
-          sellerTitle.textContent = `Checkout Pro — ${data.storeName || storeId} (Orden ${data.order.id})`;
-        }
-        showStep('mp-step-sandbox-simulator');
+        window.location.href = targetUrl;
       } catch (err) {
         showStep('mp-step-shipping');
         if (errBox) {
           errBox.textContent = err.message || 'Error al iniciar el pago con Mercado Pago.';
           errBox.style.display = 'block';
         }
-      }
-    },
-
-    async simulateSandboxReturn(mpStatus) {
-      if (!_lastCreatedOrder) return;
-      const storeId = getActiveStoreId();
-      const paymentId = `SANDBOX_PAY_${Date.now()}`;
-
-      showStep('mp-step-processing');
-      const procTitle = document.getElementById('mp-processing-title');
-      if (procTitle) procTitle.textContent = 'Confirmando notificación de pago...';
-
-      try {
-        const res = await fetch('/api/payments/mp/verify-order', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            storeId,
-            orderId: _lastCreatedOrder.id,
-            paymentId,
-            sandboxStatus: mpStatus
-          })
-        });
-        const data = await res.json();
-        const updatedOrder = (data && data.order) || _lastCreatedOrder;
-        renderReceiptState(updatedOrder, _activeStore && _activeStore.name);
-      } catch (_) {
-        renderReceiptState(_lastCreatedOrder, _activeStore && _activeStore.name);
       }
     },
 

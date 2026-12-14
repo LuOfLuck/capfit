@@ -1,5 +1,7 @@
 /**
- * CAPFIT — Suscripciones: Renderizado de Tarjetas de Planes, Banner de Cuota y FAQ
+ * CAPFIT — Suscripciones: Renderizado Seguro de Tarjetas de Planes, Banner de Cuota y FAQ
+ * (SUB-04, SUB-05, SUB-07, SUB-09: HTML escapado contra XSS, retorno real con /api/subscriptions/verify,
+ * banners de cancelación programada / período de gracia / suspensión)
  */
 
 (() => {
@@ -7,20 +9,35 @@
 
   const S = window._CapfitSuscripcion;
   const { estado } = S;
+  const esc = S.escapeHtml || (v => String(v || ''));
+
+  function formatShortDate(isoStr) {
+    if (!isoStr) return '';
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleDateString('es-AR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  }
 
   function renderizarTarjetaPlan(plan) {
     const validacion = S.validarNivelUsuario(plan.id);
     const isCurrent = validacion.isCurrent;
-    const isPopular = plan.popular;
+    const isPopular = Boolean(plan.popular);
+    const safeId = esc(plan.id);
+    const safeName = esc(plan.name);
+    const safeBadge = esc(plan.badge);
+    const safeBadgeColor = esc(plan.badgeColor || '#64748b');
+    const safeTagline = esc(plan.tagline);
+    const safePrice = esc(plan.price_formatted_ars);
+    const features = Array.isArray(plan.features) ? plan.features : [];
 
     return `
-      <div class="sub-plan-card ${isCurrent ? 'current-plan-card' : ''} ${isPopular ? 'popular-plan-card' : ''}" data-plan-id="${plan.id}">
-        ${isPopular ? `<div class="sub-popular-ribbon">${plan.badge}</div>` : ''}
+      <div class="sub-plan-card ${isCurrent ? 'current-plan-card' : ''} ${isPopular ? 'popular-plan-card' : ''}" data-plan-id="${safeId}">
+        ${isPopular ? `<div class="sub-popular-ribbon">${safeBadge}</div>` : ''}
 
         <div class="sub-card-header">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
-            <span class="sub-tier-tag" style="background:${plan.badgeColor}18;color:${plan.badgeColor};border:1px solid ${plan.badgeColor}38">
-              ${plan.badge}
+            <span class="sub-tier-tag" style="background:${safeBadgeColor}18;color:${safeBadgeColor};border:1px solid ${safeBadgeColor}38">
+              ${safeBadge}
             </span>
             ${isCurrent ? `
               <span class="sub-active-badge">
@@ -29,13 +46,13 @@
             ` : ''}
           </div>
 
-          <h3 class="sub-plan-title">${plan.name}</h3>
-          <p class="sub-plan-desc">${plan.tagline}</p>
+          <h3 class="sub-plan-title">${safeName}</h3>
+          <p class="sub-plan-desc">${safeTagline}</p>
         </div>
 
         <div class="sub-price-block">
           <div class="sub-price-main">
-            <span class="sub-price-val">${plan.price_formatted_ars}</span>
+            <span class="sub-price-val">${safePrice}</span>
             ${plan.price_monthly_ars > 0 ? `<span class="sub-price-period">/ mes</span>` : ''}
           </div>
           ${plan.price_monthly_ars === 0 ? `
@@ -48,16 +65,16 @@
         <div class="sub-quota-highlight">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:18px;height:18px;color:#10b981;flex-shrink:0"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
           <div>
-            <strong>${plan.generations_per_month.toLocaleString('es-AR')} fotos IA / mes</strong>
-            <span>Probador virtual de alta fidelidad</span>
+            <strong>${Number(plan.generations_per_month || 0).toLocaleString('es-AR')} fotos IA / mes</strong>
+            <span>${plan.modelTier === 'hd' ? 'Probador virtual calidad HD' : 'Probador virtual estándar'}</span>
           </div>
         </div>
 
         <ul class="sub-features-list">
-          ${plan.features.map(f => `
+          ${features.map(f => `
             <li>
               <svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5" style="width:16px;height:16px;flex-shrink:0"><polyline points="20 6 9 17 4 12"/></svg>
-              <span>${f}</span>
+              <span>${esc(f)}</span>
             </li>
           `).join('')}
         </ul>
@@ -71,7 +88,7 @@
             <button
               type="button"
               class="sub-btn-subscribe ${isPopular ? 'btn-popular' : ''}"
-              onclick="SuscripcionManager.handleSelectPlan('${plan.id}')"
+              onclick="SuscripcionManager.handleSelectPlan('${safeId}')"
             >
               <span>${validacion.isUpgrade ? 'Mejorar a este Plan' : 'Elegir Plan'}</span>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
@@ -87,9 +104,42 @@
     const planes = S.obtenerPlanesCalculados();
     const currentPlan = planes.find(p => p.id === curState.planActualId) || planes[0];
     const cuota = S.obtenerEstadoCuota();
-    const activeStoreName = (curState.storeData && curState.storeData.storeName) ||
+    const rawStoreName = (curState.storeData && curState.storeData.storeName) ||
       (window.AdminPanel && typeof window.AdminPanel.getCurrentStoreName === 'function' && window.AdminPanel.getCurrentStoreName()) ||
       curState.storeId || 'Mi Tienda';
+    const safeStoreName = esc(rawStoreName);
+    const safePlanName = esc(currentPlan.name);
+    const safePrice = esc(currentPlan.price_formatted_ars);
+
+    const subStatus = curState.estadoSuscripcion || 'active';
+    const access = curState.subscriptionAccess || {};
+    const isCancelling = subStatus === 'cancelling';
+    const isGrace = subStatus === 'grace_period' || access.status === 'grace_period';
+    const isSuspended = subStatus === 'suspended' || access.status === 'suspended';
+
+    let statusNoticeHtml = '';
+    if (isSuspended) {
+      statusNoticeHtml = `
+        <div style="width:100%;margin-top:12px;padding:12px 14px;border-radius:10px;background:rgba(239,68,68,0.18);border:1px solid rgba(239,68,68,0.45);color:#fecaca;font-size:0.84rem;">
+          <strong>Suscripción suspendida:</strong> finalizó el período de gracia de 7 días. Elegí un plan para reactivar las ventas y el probador IA de tu tienda.
+        </div>
+      `;
+    } else if (isGrace) {
+      const daysLeft = access.graceDaysRemaining || 7;
+      const graceDate = formatShortDate(curState.gracePeriodEndsAt || access.graceEndsAt);
+      statusNoticeHtml = `
+        <div style="width:100%;margin-top:12px;padding:12px 14px;border-radius:10px;background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.45);color:#fde68a;font-size:0.84rem;">
+          <strong>Período de gracia activo (${daysLeft} día${daysLeft === 1 ? '' : 's'} restantes${graceDate ? ` · hasta ${esc(graceDate)}` : ''}):</strong> hubo un problema con el último cobro recurrente. Las ventas siguen activas, pero el probador IA está pausado hasta regularizar tu plan.
+        </div>
+      `;
+    } else if (isCancelling) {
+      const endDate = formatShortDate(curState.subscriptionExpiresAt);
+      statusNoticeHtml = `
+        <div style="width:100%;margin-top:12px;padding:12px 14px;border-radius:10px;background:rgba(59,130,246,0.18);border:1px solid rgba(96,165,250,0.45);color:#bfdbfe;font-size:0.84rem;">
+          <strong>Cancelación programada:</strong> tu débito automático ya fue cancelado en Mercado Pago. Conservás tu plan <strong>${safePlanName}</strong>${endDate ? ` hasta el <strong>${esc(endDate)}</strong>` : ' hasta el fin del período abonado'} y luego pasarás automáticamente a <strong>FREE</strong>.
+        </div>
+      `;
+    }
 
     return `
       <div class="sub-usage-hero-card">
@@ -97,13 +147,13 @@
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
             <div class="sub-usage-badge" style="margin-bottom:0">
               <span class="sub-dot-pulse"></span>
-              <span>Plan Activo: <strong>${currentPlan.name}</strong></span>
+              <span>Plan Activo: <strong>${safePlanName}</strong></span>
             </div>
             <div style="background:rgba(255,255,255,0.14);border:1px solid rgba(255,255,255,0.25);color:#ffffff;padding:4px 12px;border-radius:999px;font-size:0.78rem;font-weight:700">
-              🏪 Tienda: ${activeStoreName}
+              🏪 Tienda: ${safeStoreName}
             </div>
           </div>
-          <h2 class="sub-usage-title">Estado de tu Suscripción — ${activeStoreName}</h2>
+          <h2 class="sub-usage-title">Estado de tu Suscripción — ${safeStoreName}</h2>
           <p class="sub-usage-desc">
             Gestioná el consumo de generaciones de IA de tu tienda y escalá a un plan superior con débito automático de Mercado Pago cuando lo necesites.
           </p>
@@ -125,16 +175,18 @@
             <span class="sub-stat-lbl">Generaciones disponibles</span>
           </div>
           <div class="sub-stat-unit">
-            <span class="sub-stat-num">${currentPlan.price_formatted_ars}</span>
+            <span class="sub-stat-num">${safePrice}</span>
             <span class="sub-stat-lbl">Costo mensual actual</span>
           </div>
           <div class="sub-stat-unit">
-            <span class="sub-stat-num">${currentPlan.id === 'free' ? 'Plan Gratuito' : 'Débito MP'}</span>
+            <span class="sub-stat-num">${currentPlan.id === 'free' ? 'Plan Gratuito' : (isCancelling ? 'Sin renovación' : 'Débito MP')}</span>
             <span class="sub-stat-lbl">Cobro automático mensual</span>
           </div>
         </div>
 
-        ${currentPlan.id !== 'free' ? `
+        ${statusNoticeHtml}
+
+        ${currentPlan.id !== 'free' && !isCancelling ? `
           <div style="width:100%;margin-top:14px;padding-top:14px;border-top:1px solid rgba(255,255,255,0.12);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
             <div style="display:flex;align-items:center;gap:8px;font-size:0.8rem;color:#cbd5e1">
               <svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" style="width:16px;height:16px"><rect x="1" y="4" width="22" height="16" rx="2" ry="2"/><line x1="1" y1="10" x2="23" y2="10"/></svg>
@@ -180,7 +232,7 @@
 
           <div class="sub-faq-card">
             <h4>¿Puedo cambiar de plan o cancelar cuando quiera?</h4>
-            <p>Sí, no hay ningún contrato de permanencia ni penalización. Podés mejorar tu plan cuando quieras o cancelarlo directamente desde este panel o desde tu propia aplicación de Mercado Pago.</p>
+            <p>Sí, sin contratos ni penalizaciones. Al cancelar, detenemos el débito automático de inmediato en Mercado Pago y conservás tu plan hasta finalizar el período ya abonado, pasando luego a FREE.</p>
           </div>
 
           <div class="sub-faq-card">
@@ -200,56 +252,57 @@
   async function renderInto(container) {
     if (!container) return;
 
-    // Detectar retorno desde checkout de Mercado Pago (?status=approved o simulated)
-    const rawSearch = window.location.search || (window.location.hash.includes('?') ? '?' + window.location.hash.split('?')[1] : '');
-    const urlParams = new URLSearchParams(rawSearch);
-    const mpStatus = urlParams.get('status');
-    const returnedPlanId = urlParams.get('plan');
-    const isSimulated = urlParams.get('simulated') === 'true';
-
-    if (mpStatus === 'approved') {
-      if (isSimulated && returnedPlanId) {
-        try {
-          await fetch('/api/subscriptions/simulate-approval', {
-            method: 'POST',
-            headers: S.getSubscriptionAuthHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ storeId: S.getActiveStoreId(), planId: returnedPlanId })
-          });
-        } catch (_) {}
-      }
-
-      setTimeout(() => {
-        if (window.showCustomModal) {
-          window.showCustomModal({
-            title: '¡Suscripción Confirmada!',
-            message: 'Tu suscripción con débito automático de Mercado Pago ha sido confirmada y activada con éxito.\n\nEl cupo mensual de fotos con IA ya está disponible en tu tienda.',
-            icon: 'success',
-            buttonText: '¡Comenzar a Usar!'
-          });
-        }
-      }, 400);
-
-      try {
-        window.history.replaceState({}, document.title, window.location.pathname + '#suscripcion');
-      } catch (_) {}
-    }
+    // SUB-04: Detectar retorno real desde Mercado Pago (?sub_return=1&plan=...&preapproval_id=...#suscripcion)
+    const urlParams = new URLSearchParams(window.location.search || '');
+    const isSubReturn = urlParams.get('sub_return') === '1' || urlParams.get('status') === 'approved';
+    const returnedPreapprovalId = urlParams.get('preapproval_id') || null;
+    const returnedPlanId = urlParams.get('plan') || null;
 
     container.innerHTML = `
       <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;padding:60px 20px;color:#64748b;min-height:300px">
         <div class="spinner" style="width:34px;height:34px;border:3px solid #e2e8f0;border-top-color:#0f172a;border-radius:50%;animation:spin 0.8s linear infinite;margin-bottom:14px"></div>
-        <span style="font-size:0.92rem;font-weight:500">Cargando planes y suscripciones...</span>
+        <span style="font-size:0.92rem;font-weight:500">${isSubReturn ? 'Verificando confirmación con Mercado Pago...' : 'Cargando planes y suscripciones...'}</span>
       </div>
     `;
+
+    let verifiedActivation = false;
+    if (isSubReturn) {
+      if (typeof S.verificarSuscripcionEnServidor === 'function') {
+        const verifyRes = await S.verificarSuscripcionEnServidor(S.getActiveStoreId(), returnedPreapprovalId);
+        if (verifyRes && verifyRes.activated) {
+          verifiedActivation = true;
+        }
+      }
+      try {
+        urlParams.delete('sub_return');
+        urlParams.delete('status');
+        urlParams.delete('plan');
+        urlParams.delete('preapproval_id');
+        const cleanQs = urlParams.toString();
+        window.history.replaceState({}, document.title, window.location.pathname + (cleanQs ? `?${cleanQs}` : '') + '#suscripcion');
+      } catch (_) {}
+    }
 
     await S.cargarEstadoSuscripcion();
     const planes = S.obtenerPlanesCalculados();
 
+    if (isSubReturn && (verifiedActivation || (returnedPlanId && estado.planActualId === returnedPlanId.toLowerCase() && estado.estadoSuscripcion === 'active'))) {
+      setTimeout(() => {
+        if (window.showCustomModal) {
+          window.showCustomModal({
+            title: '¡Suscripción Confirmada!',
+            message: 'Tu suscripción con débito automático de Mercado Pago fue verificada y activada con éxito.\n\nEl cupo mensual de fotos con IA ya está disponible en tu tienda.',
+            icon: 'success',
+            buttonText: '¡Comenzar a Usar!'
+          });
+        }
+      }, 250);
+    }
+
     container.innerHTML = `
       <div class="suscripcion-wrapper">
-        <!-- Usage & Status Hero Banner -->
         ${renderizarBannerEstado(estado)}
 
-        <!-- Plans Grid -->
         <div class="sub-section-title-wrap">
           <h2 class="sub-section-title">Elegí el Plan que mejor se adapte a tu Tienda</h2>
           <p class="sub-section-sub">
@@ -261,7 +314,6 @@
           ${planes.map(p => renderizarTarjetaPlan(p, estado)).join('')}
         </div>
 
-        <!-- FAQ Section -->
         ${renderizarFaq()}
       </div>
     `;

@@ -19,6 +19,7 @@ const http = require('node:http');
 const app = require('../server');
 const AuthGuard = require('../src/auth-guard');
 const StoreManager = require('../src/store-manager');
+const FirebaseDb = require('../src/firebase-db');
 
 function request(server, { method = 'GET', path: reqPath = '/', headers = {}, body = null }) {
   return new Promise((resolve, reject) => {
@@ -86,6 +87,8 @@ async function runPhase0Tests() {
 
   console.log('\n🏗️  Ejecutando Suite de Infraestructura Fase 0 (CapFit Multi-Tenant Ready)...\n');
 
+  await StoreManager.init();
+
   const tienda1OwnerToken = AuthGuard.signSessionToken({
     role: 'store_owner',
     storeId: 'tienda1',
@@ -107,7 +110,7 @@ async function runPhase0Tests() {
   });
 
   // ── 2. AISLAMIENTO ESTRICTO POR SUBDOMINIO ──
-  await test('Bloquea consultas de catálogo y creación de órdenes cruzadas desde un subdominio dedicado (403)', async () => {
+  await test('Bloquea consultas de catálogo y creación de órdenes/checkouts cruzados desde un subdominio dedicado (403)', async () => {
     const crossProducts = await request(server, {
       method: 'GET',
       path: '/api/products?store=tienda2',
@@ -118,37 +121,55 @@ async function runPhase0Tests() {
     const crossOrder = await request(server, {
       method: 'POST',
       path: '/api/orders?store=tienda2',
-      headers: { Host: 'tienda1.capfit.store' },
+      headers: {
+        Host: 'tienda1.capfit.store',
+        Authorization: `Bearer ${tienda1OwnerToken}`
+      },
       body: {
         storeId: 'tienda2',
         items: [{ id: 1, quantity: 1 }]
       }
     });
     assert.equal(crossOrder.status, 403, 'POST /api/orders para tienda2 desde tienda1.capfit.store debe devolver 403');
+    assert.equal(crossOrder.json.code, 'CROSS_TENANT_FORBIDDEN');
+
+    const crossCheckout = await request(server, {
+      method: 'POST',
+      path: '/api/payments/mp/create-preference?store=tienda2',
+      headers: { Host: 'tienda1.capfit.store' },
+      body: {
+        storeId: 'tienda2',
+        items: [{ id: 1, quantity: 1 }]
+      }
+    });
+    assert.equal(crossCheckout.status, 403, 'POST /api/payments/mp/create-preference para tienda2 desde tienda1.capfit.store debe devolver 403');
+    assert.equal(crossCheckout.json.code, 'CROSS_TENANT_FORBIDDEN');
   });
 
   // ── 3. VALIDACIÓN DE PRODUCTOS INEXISTENTES Y STOCK EN SERVIDOR ──
-  await test('POST /api/orders rechaza productos inexistentes en el catálogo de la tienda (400) y stock insuficiente (400 INSUFFICIENT_STOCK)', async () => {
+  await test('POST /api/orders (Admin) rechaza productos inexistentes en catálogo (400) y stock insuficiente (400 INSUFFICIENT_STOCK)', async () => {
     const fakeProdRes = await request(server, {
       method: 'POST',
       path: '/api/orders?store=tienda1',
+      headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
       body: {
         items: [{ id: 999999, nombre: 'Gorra Fantasma', quantity: 1, precio: 10 }]
       }
     });
     assert.equal(fakeProdRes.status, 400);
-    assert.match(fakeProdRes.json.error, /no existe en el catálogo oficial/i);
+    assert.match(fakeProdRes.json.error, /Producto inválido o no perteneciente a esta tienda/i);
 
     const prodRes = await request(server, {
       method: 'GET',
       path: '/api/products?store=tienda1'
     });
-    const realProduct = prodRes.json[0];
+    const realProduct = prodRes.json.find((p) => Number(p.stock) > 0) || prodRes.json[0];
     assert.ok(realProduct);
 
     const excessStockRes = await request(server, {
       method: 'POST',
       path: '/api/orders?store=tienda1',
+      headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
       body: {
         items: [{ id: realProduct.id, quantity: 99999 }]
       }
@@ -163,95 +184,107 @@ async function runPhase0Tests() {
       method: 'GET',
       path: '/api/products?store=tienda1'
     });
-    const catalogItem = prodRes.json[0];
+    const catalogItem = prodRes.json.find((p) => Number(p.stock) >= 1 && Number(p.precio) > 0);
+    assert.ok(catalogItem, 'Debe existir al menos un producto con stock >= 1 en tienda1');
 
-    const buyerToken = AuthGuard.signSessionToken({
-      role: 'customer',
-      storeId: 'tienda1',
-      uid: 'buyer_uid_phase0',
-      email: 'comprador.phase0@gmail.com'
-    });
+    let createdOrderId = null;
+    try {
+      const firstOrderRes = await request(server, {
+        method: 'POST',
+        path: '/api/orders?store=tienda1',
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+        body: {
+          id: '#CUSTOM-SPOOFED-ID',
+          userId: 'spoofed_buyer_uid',
+          buyerEmail: 'comprador.phase0@gmail.com',
+          customer: {
+            name: 'Lucía Compradora',
+            email: 'comprador.phase0@gmail.com',
+            phone: '+54 9 11 5555-4444',
+            address: 'Av. Santa Fe 3200',
+            city: 'CABA',
+            postalCode: '1425'
+          },
+          shippingTracking: { carrier: 'Correo Argentino' },
+          notes: 'Entregar en portería',
+          items: [{ id: catalogItem.id, quantity: 1 }]
+        }
+      });
 
-    const firstOrderRes = await request(server, {
-      method: 'POST',
-      path: '/api/orders?store=tienda1',
-      headers: { Authorization: `Bearer ${buyerToken}` },
-      body: {
-        id: '#CUSTOM-SPOOFED-ID',
-        userId: 'buyer_uid_phase0',
-        buyerEmail: 'comprador.phase0@gmail.com',
-        customer: {
-          name: 'Lucía Compradora',
-          email: 'comprador.phase0@gmail.com',
-          phone: '+54 9 11 5555-4444',
-          address: 'Av. Santa Fe 3200',
-          city: 'CABA',
-          postalCode: '1425'
-        },
-        shippingTracking: { carrier: 'Correo Argentino' },
-        notes: 'Entregar en portería',
-        items: [{ id: catalogItem.id, quantity: 1 }]
+      assert.equal(firstOrderRes.status, 201);
+      const order1 = firstOrderRes.json.order;
+      createdOrderId = order1.id;
+      assert.notEqual(order1.id, '#CUSTOM-SPOOFED-ID', 'El servidor no debe aceptar un orderId arbitrario enviado por el cliente');
+      assert.ok(order1.id.startsWith('#MP-'), 'El orderId debe generarse en el servidor con formato #MP-...');
+      assert.equal(order1.userId, 'owner_tienda1', 'userId debe provenir del token verificado, nunca del body');
+      assert.equal(order1.buyerEmail, 'comprador.phase0@gmail.com');
+      assert.equal(order1.notes, 'Entregar en portería');
+      assert.equal(order1.shippingTracking.carrier, 'Correo Argentino');
+      assert.equal(order1.paymentStatus, 'Pendiente');
+      assert.equal(order1.stockDeducted, false, 'Crear una orden pendiente no debe descontar stock (SEC-05)');
+      assert.ok(order1.externalReference.startsWith(`ord_tienda1_${order1.id}`));
+
+      // Verificar lectura completa desde GET /api/orders
+      const listOrdersRes = await request(server, {
+        method: 'GET',
+        path: '/api/orders?store=tienda1',
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` }
+      });
+      assert.equal(listOrdersRes.status, 200);
+      const persisted = listOrdersRes.json.find((o) => o.id === order1.id);
+      assert.ok(persisted, 'La orden recién creada debe recuperarse íntegramente');
+      assert.equal(persisted.userId, 'owner_tienda1');
+      assert.equal(persisted.buyerEmail, 'comprador.phase0@gmail.com');
+      assert.equal(persisted.notes, 'Entregar en portería');
+      assert.equal(persisted.shippingTracking.carrier, 'Correo Argentino');
+      assert.equal(persisted.paymentStatus, 'Pendiente');
+    } finally {
+      if (createdOrderId) {
+        await FirebaseDb.deleteOrder(createdOrderId, 'tienda1').catch(() => {});
       }
-    });
-
-    assert.equal(firstOrderRes.status, 201);
-    const order1 = firstOrderRes.json.order;
-    assert.notEqual(order1.id, '#CUSTOM-SPOOFED-ID', 'El servidor no debe aceptar un orderId arbitrario enviado por el cliente');
-    assert.ok(order1.id.startsWith('#MP-'), 'El orderId debe generarse en el servidor con formato #MP-...');
-    assert.equal(order1.userId, 'buyer_uid_phase0');
-    assert.equal(order1.buyerEmail, 'comprador.phase0@gmail.com');
-    assert.equal(order1.notes, 'Entregar en portería');
-    assert.equal(order1.shippingTracking.carrier, 'Correo Argentino');
-    assert.equal(order1.paymentStatus, 'Pendiente');
-    assert.ok(order1.externalReference.startsWith(`ord_tienda1_${order1.id}`));
-
-    // Verificar lectura completa desde GET /api/orders
-    const listOrdersRes = await request(server, {
-      method: 'GET',
-      path: '/api/orders?store=tienda1',
-      headers: { Authorization: `Bearer ${tienda1OwnerToken}` }
-    });
-    assert.equal(listOrdersRes.status, 200);
-    const persisted = listOrdersRes.json.find((o) => o.id === order1.id);
-    assert.ok(persisted, 'La orden recién creada debe recuperarse íntegramente');
-    assert.equal(persisted.userId, 'buyer_uid_phase0');
-    assert.equal(persisted.buyerEmail, 'comprador.phase0@gmail.com');
-    assert.equal(persisted.notes, 'Entregar en portería');
-    assert.equal(persisted.shippingTracking.carrier, 'Correo Argentino');
-    assert.equal(persisted.paymentStatus, 'Pendiente');
+    }
   });
 
   // ── 5. CIFRADO AES-256-GCM DE CREDENCIALES MP Y HASHING SCRYPT DE CONTRASEÑAS ──
   await test('Cifra y descifra credenciales OAuth de Mercado Pago con AES-256-GCM por tienda sin fugas en texto plano', async () => {
+    const prevCreds = await StoreManager.getStorePaymentCredentials('tienda1');
     const rawAccessToken = 'APP_USR-9988776655443322-041111-secret-seller-token-tienda1';
     const rawRefreshToken = 'TG-67890abcdef-refresh-token-tienda1';
 
-    await StoreManager.saveStorePaymentCredentials('tienda1', {
-      mpConnected: true,
-      mpUserId: '192837465',
-      mpPublicKey: 'APP_USR-public-key-tienda1',
-      accessToken: rawAccessToken,
-      refreshToken: rawRefreshToken,
-      mpTokenExpiresAt: new Date(Date.now() + 86400 * 1000).toISOString(),
-      mpConnectionMode: 'oauth'
-    });
+    try {
+      await StoreManager.saveStorePaymentCredentials('tienda1', {
+        mpConnected: true,
+        mpUserId: '192837465',
+        mpPublicKey: 'APP_USR-public-key-tienda1',
+        accessToken: rawAccessToken,
+        refreshToken: rawRefreshToken,
+        mpTokenExpiresAt: new Date(Date.now() + 86400 * 1000).toISOString(),
+        mpConnectionMode: 'oauth'
+      });
 
-    const decrypted = await StoreManager.getStorePaymentCredentials('tienda1');
-    assert.ok(decrypted);
-    assert.equal(decrypted.mpConnected, true);
-    assert.equal(decrypted.mpUserId, '192837465');
-    assert.equal(decrypted.accessToken, rawAccessToken);
-    assert.equal(decrypted.refreshToken, rawRefreshToken);
+      const decrypted = await StoreManager.getStorePaymentCredentials('tienda1');
+      assert.ok(decrypted);
+      assert.equal(decrypted.mpConnected, true);
+      assert.equal(decrypted.mpUserId, '192837465');
+      assert.equal(decrypted.accessToken, rawAccessToken);
+      assert.equal(decrypted.refreshToken, rawRefreshToken);
 
-    // Verificar que el objeto público de la tienda jamás exponga tokens
-    const publicStore = StoreManager.getStoreById('tienda1');
-    assert.equal(publicStore.accessToken, undefined);
-    assert.equal(publicStore.mpAccessTokenEncrypted, undefined);
+      // Verificar que el objeto público de la tienda jamás exponga tokens
+      const publicStore = StoreManager.getStoreById('tienda1');
+      assert.equal(publicStore.accessToken, undefined);
+      assert.equal(publicStore.mpAccessTokenEncrypted, undefined);
 
-    // Desconectar credenciales y verificar limpieza
-    await StoreManager.clearStorePaymentCredentials('tienda1');
-    const afterDisconnect = await StoreManager.getStorePaymentCredentials('tienda1');
-    assert.equal(afterDisconnect, null, 'Tras desconectar credenciales no debe quedar ningún secreto activo en memoria ni BD');
+      // Desconectar credenciales y verificar limpieza
+      await StoreManager.clearStorePaymentCredentials('tienda1');
+      const afterDisconnect = await StoreManager.getStorePaymentCredentials('tienda1');
+      assert.equal(afterDisconnect, null, 'Tras desconectar credenciales no debe quedar ningún secreto activo en memoria ni BD');
+    } finally {
+      if (prevCreds && prevCreds.accessToken) {
+        await StoreManager.saveStorePaymentCredentials('tienda1', prevCreds);
+      } else {
+        await StoreManager.clearStorePaymentCredentials('tienda1');
+      }
+    }
   });
 
   await test('Almacena y verifica contraseñas de administradores de tienda con scrypt + timingSafeEqual', async () => {
@@ -264,14 +297,20 @@ async function runPhase0Tests() {
   // ── 6. REGLAS DE 7 DÍAS DE GRACIA DE SUSCRIPCIÓN ──
   await test('Aplica el período de gracia de 7 días: permite órdenes pero bloquea IA en gracia (<=7d), y suspende todo tras >7 días', async () => {
     const origStore = StoreManager.getStoreById('tienda1');
+    const origPlanId = origStore.planId || 'starter';
+    const origPlan = origStore.plan || 'Starter';
     const origStatus = origStore.subscriptionStatus || 'active';
     const origExpires = origStore.subscriptionExpiresAt || null;
+    const origGrace = origStore.gracePeriodEndsAt || null;
 
     try {
-      // Caso A: Suscripción vencida hace 3 días (dentro de los 7 días de gracia)
-      StoreManager.updateStore('tienda1', {
+      // Caso A: Suscripción paga vencida hace 3 días (dentro de los 7 días de gracia)
+      await StoreManager.updateStoreAndSync('tienda1', {
+        planId: 'starter',
+        plan: 'Starter',
         subscriptionStatus: 'past_due',
-        subscriptionExpiresAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
+        subscriptionExpiresAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
+        gracePeriodEndsAt: null
       });
 
       const graceAccess = StoreManager.getStoreSubscriptionAccess('tienda1');
@@ -283,10 +322,13 @@ async function runPhase0Tests() {
       assert.equal(aiCheckGrace.allowed, false);
       assert.equal(aiCheckGrace.code, 'SUBSCRIPTION_IN_GRACE_PERIOD');
 
-      // Caso B: Suscripción vencida hace 10 días (suspendida >7 días)
-      StoreManager.updateStore('tienda1', {
+      // Caso B: Suscripción paga vencida hace 10 días (suspendida >7 días)
+      await StoreManager.updateStoreAndSync('tienda1', {
+        planId: 'starter',
+        plan: 'Starter',
         subscriptionStatus: 'expired',
-        subscriptionExpiresAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString()
+        subscriptionExpiresAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString(),
+        gracePeriodEndsAt: null
       });
 
       const suspendedAccess = StoreManager.getStoreSubscriptionAccess('tienda1');
@@ -298,21 +340,35 @@ async function runPhase0Tests() {
         method: 'GET',
         path: '/api/products?store=tienda1'
       });
-      const catalogItem = prodRes.json[0];
+      const catalogItem = prodRes.json.find((p) => Number(p.stock) >= 1) || prodRes.json[0];
 
       const blockedOrderRes = await request(server, {
         method: 'POST',
         path: '/api/orders?store=tienda1',
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
         body: {
           items: [{ id: catalogItem.id, quantity: 1 }]
         }
       });
       assert.equal(blockedOrderRes.status, 403);
       assert.equal(blockedOrderRes.json.code, 'STORE_SUSPENDED');
+
+      const blockedCheckoutRes = await request(server, {
+        method: 'POST',
+        path: '/api/payments/mp/create-preference?store=tienda1',
+        body: {
+          items: [{ id: catalogItem.id, quantity: 1 }]
+        }
+      });
+      assert.equal(blockedCheckoutRes.status, 403);
+      assert.equal(blockedCheckoutRes.json.code, 'STORE_SUSPENDED');
     } finally {
-      StoreManager.updateStore('tienda1', {
+      await StoreManager.updateStoreAndSync('tienda1', {
+        planId: origPlanId,
+        plan: origPlan,
         subscriptionStatus: origStatus,
-        subscriptionExpiresAt: origExpires
+        subscriptionExpiresAt: origExpires,
+        gracePeriodEndsAt: origGrace
       });
     }
   });
@@ -335,24 +391,36 @@ async function runPhase0Tests() {
     assert.equal(crossUpload.status, 403);
 
     // Subida legítima en su propia tienda (tienda1)
-    const ownUpload = await request(server, {
-      method: 'POST',
-      path: '/api/admin/upload?store=tienda1',
-      headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
-      body: {
-        storeId: 'tienda1',
-        filename: 'gorra_test_fase0.webp',
-        base64: tinyWebpBase64
+    let uploadedLocalFile = null;
+    try {
+      const ownUpload = await request(server, {
+        method: 'POST',
+        path: '/api/admin/upload?store=tienda1',
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+        body: {
+          storeId: 'tienda1',
+          filename: 'gorra_test_fase0.webp',
+          base64: tinyWebpBase64
+        }
+      });
+      assert.equal(ownUpload.status, 200);
+      assert.equal(ownUpload.json.ok, true);
+      assert.equal(ownUpload.json.storeId, 'tienda1');
+      assert.ok(
+        ownUpload.json.path.startsWith('stores/tienda1/products/tienda1_gorra_test_fase0_'),
+        `La ruta lógica debe estar aislada bajo stores/tienda1/products/, recibido: ${ownUpload.json.path}`
+      );
+      assert.ok(ownUpload.json.url, 'Debe devolver una URL válida para el catálogo');
+
+      // Si cayó en fallback local en disco, registrarlo para limpieza y no ensuciar git
+      if (typeof ownUpload.json.url === 'string' && ownUpload.json.url.startsWith('assets/gorras/tienda1_gorra_test_fase0_')) {
+        uploadedLocalFile = path.join(__dirname, '..', ownUpload.json.url);
       }
-    });
-    assert.equal(ownUpload.status, 200);
-    assert.equal(ownUpload.json.ok, true);
-    assert.equal(ownUpload.json.storeId, 'tienda1');
-    assert.ok(
-      ownUpload.json.path.startsWith('stores/tienda1/products/tienda1_gorra_test_fase0_'),
-      `La ruta lógica debe estar aislada bajo stores/tienda1/products/, recibido: ${ownUpload.json.path}`
-    );
-    assert.ok(ownUpload.json.url, 'Debe devolver una URL válida para el catálogo');
+    } finally {
+      if (uploadedLocalFile && fs.existsSync(uploadedLocalFile)) {
+        fs.unlinkSync(uploadedLocalFile);
+      }
+    }
   });
 
   await new Promise((resolve) => server.close(resolve));

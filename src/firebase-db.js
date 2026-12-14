@@ -1,35 +1,150 @@
 /**
  * Firebase Firestore & Storage Integration for CAPFIT Multi-Tenant SaaS
+ *
+ * Arquitectura de Seguridad (SEC-03):
+ * - Modo Primario (Producción y recomendado): Firebase Admin SDK (`firebase-admin`)
+ *   inicializado vía `FIREBASE_SERVICE_ACCOUNT_JSON`, `FIREBASE_CLIENT_EMAIL` +
+ *   `FIREBASE_PRIVATE_KEY`, o `GOOGLE_APPLICATION_CREDENTIALS`. Permite cerrar
+ *   `firestore.rules` eliminando todos los `request.auth == null`.
+ * - Modo Respaldo (solo si aún no se cargó Service Account en entorno local):
+ *   SDK Cliente (`firebase/firestore`) con advertencia explícita en logs.
+ *
+ * Expone primitivas unificadas (`getDocData`, `setDocData`, `updateDocData`,
+ * `deleteDocData`, `queryCollection`, `runFirestoreTransaction`,
+ * `adjustStoreProductsStockAtomic`, `claimWebhookEvent`) para que ningún módulo
+ * del backend dependa directamente de `firebase/firestore`.
  */
 
-const { initializeApp } = require('firebase/app');
-const {
-  getFirestore,
-  doc,
-  getDoc,
-  getDocs,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  collection,
-  query,
-  where,
-  getDocFromServer,
-  increment
-} = require('firebase/firestore');
-const {
-  getStorage,
-  ref: storageRef,
-  uploadBytes,
-  getDownloadURL
-} = require('firebase/storage');
-
+const crypto = require('crypto');
 const firebaseConfig = require('../firebase-applet-config.json');
 
-// Initialize Firebase App, Firestore & Storage
-const app = initializeApp(firebaseConfig);
-const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-const storage = getStorage(app, firebaseConfig.storageBucket ? `gs://${firebaseConfig.storageBucket}` : undefined);
+// Sentinels agnósticos de SDK (traducidos automáticamente a Admin FieldValue o Client SDK)
+const SERVER_TIMESTAMP = Object.freeze({ __capfitSentinel: 'serverTimestamp' });
+const DELETE_FIELD = Object.freeze({ __capfitSentinel: 'deleteField' });
+function incrementValue(n) {
+  return { __capfitSentinel: 'increment', value: Number(n) || 0 };
+}
+
+let sdkMode = 'client';
+let adminApp = null;
+let adminDb = null;
+let adminStorage = null;
+let AdminFieldValue = null;
+
+let clientApp = null;
+let clientDb = null;
+let clientStorage = null;
+let clientFs = null;
+let clientSt = null;
+
+function parseServiceAccountFromEnv() {
+  const rawJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (rawJson) {
+    try {
+      const decoded = rawJson.startsWith('{')
+        ? rawJson
+        : Buffer.from(rawJson, 'base64').toString('utf8');
+      const parsed = JSON.parse(decoded);
+      if (parsed && parsed.client_email && parsed.private_key) {
+        parsed.private_key = String(parsed.private_key).replace(/\\n/g, '\n');
+        return parsed;
+      }
+    } catch (err) {
+      console.error('❌ [FirebaseDb] Error parseando FIREBASE_SERVICE_ACCOUNT_JSON:', err.message);
+    }
+  }
+
+  const clientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+  const privateKey = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
+  if (clientEmail && privateKey) {
+    return {
+      project_id: process.env.FIREBASE_PROJECT_ID || firebaseConfig.projectId,
+      client_email: clientEmail,
+      private_key: privateKey.replace(/\\n/g, '\n')
+    };
+  }
+
+  return null;
+}
+
+function initFirebaseAdminIfConfigured() {
+  const serviceAccount = parseServiceAccountFromEnv();
+  const hasAppDefaultCreds = Boolean((process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim());
+
+  if (!serviceAccount && !hasAppDefaultCreds) {
+    return false;
+  }
+
+  try {
+    const adminAppMod = require('firebase-admin/app');
+    const adminFsMod = require('firebase-admin/firestore');
+    const adminStMod = require('firebase-admin/storage');
+
+    const projectId = (serviceAccount && serviceAccount.project_id) || process.env.FIREBASE_PROJECT_ID || firebaseConfig.projectId;
+    const storageBucket = process.env.FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket;
+
+    const existingApps = adminAppMod.getApps();
+    if (existingApps.length > 0) {
+      adminApp = existingApps[0];
+    } else {
+      adminApp = adminAppMod.initializeApp({
+        credential: serviceAccount
+          ? adminAppMod.cert(serviceAccount)
+          : adminAppMod.applicationDefault(),
+        projectId,
+        storageBucket
+      });
+    }
+
+    const dbId = firebaseConfig.firestoreDatabaseId;
+    adminDb = dbId && dbId !== '(default)'
+      ? adminFsMod.getFirestore(adminApp, dbId)
+      : adminFsMod.getFirestore(adminApp);
+    if (typeof adminDb.settings === 'function') {
+      try {
+        adminDb.settings({ ignoreUndefinedProperties: true });
+      } catch (_) {}
+    }
+
+    AdminFieldValue = adminFsMod.FieldValue;
+    adminStorage = adminStMod.getStorage(adminApp);
+    sdkMode = 'admin';
+    return true;
+  } catch (err) {
+    console.error('❌ [FirebaseDb] Falló inicialización de Firebase Admin SDK:', err.message);
+    return false;
+  }
+}
+
+function initFirebaseClientFallback() {
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+  const logLevel = isProd ? 'error' : 'warn';
+  console[logLevel](
+    isProd
+      ? '🚨 [FirebaseDb] FIREBASE_SERVICE_ACCOUNT_JSON no configurada en producción. Usando SDK cliente temporal; configure la Service Account para operar con firestore.rules cerradas.'
+      : '⚠️ [FirebaseDb] FIREBASE_SERVICE_ACCOUNT_JSON no configurada; iniciando en modo SDK cliente de respaldo.'
+  );
+
+  const { initializeApp } = require('firebase/app');
+  clientFs = require('firebase/firestore');
+  clientSt = require('firebase/storage');
+
+  clientApp = initializeApp(firebaseConfig);
+  clientDb = clientFs.getFirestore(clientApp, firebaseConfig.firestoreDatabaseId);
+  clientStorage = clientSt.getStorage(
+    clientApp,
+    firebaseConfig.storageBucket ? `gs://${firebaseConfig.storageBucket}` : undefined
+  );
+  sdkMode = 'client';
+}
+
+if (!initFirebaseAdminIfConfigured()) {
+  initFirebaseClientFallback();
+}
+
+const db = sdkMode === 'admin' ? adminDb : clientDb;
+const app = sdkMode === 'admin' ? adminApp : clientApp;
+const storage = sdkMode === 'admin' ? adminStorage : clientStorage;
 
 let isConnected = false;
 let connectionError = null;
@@ -40,7 +155,7 @@ const OperationType = {
   DELETE: 'delete',
   LIST: 'list',
   GET: 'get',
-  WRITE: 'write',
+  WRITE: 'write'
 };
 
 function handleFirestoreError(error, operationType, path) {
@@ -48,32 +163,218 @@ function handleFirestoreError(error, operationType, path) {
     error: error instanceof Error ? error.message : String(error),
     operationType,
     path,
+    sdkMode,
     timestamp: new Date().toISOString()
   };
   console.error('Firestore Error:', JSON.stringify(errInfo));
   return errInfo;
 }
 
-/**
- * CRITICAL CONSTRAINT: Test connection to Firestore on boot using getDocFromServer
- */
+// ── TRADUCCIÓN DE SENTINELS Y REFERENCIAS UNIFICADAS ──
+
+function translateWritePayload(value) {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object') return value;
+
+  if (value.__capfitSentinel === 'serverTimestamp') {
+    return sdkMode === 'admin' ? AdminFieldValue.serverTimestamp() : clientFs.serverTimestamp();
+  }
+  if (value.__capfitSentinel === 'deleteField') {
+    return sdkMode === 'admin' ? AdminFieldValue.delete() : clientFs.deleteField();
+  }
+  if (value.__capfitSentinel === 'increment') {
+    return sdkMode === 'admin'
+      ? AdminFieldValue.increment(value.value)
+      : clientFs.increment(value.value);
+  }
+
+  if (Array.isArray(value)) {
+    return value.map(item => translateWritePayload(item)).filter(item => item !== undefined);
+  }
+
+  if (value instanceof Date) return value;
+
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v === undefined) continue;
+    const translated = translateWritePayload(v);
+    if (translated !== undefined) {
+      out[k] = translated;
+    }
+  }
+  return out;
+}
+
+function getDocRef(pathSegments) {
+  const segs = Array.isArray(pathSegments)
+    ? pathSegments.map(s => String(s))
+    : String(pathSegments).split('/').filter(Boolean);
+
+  if (sdkMode === 'admin') {
+    return adminDb.doc(segs.join('/'));
+  }
+  return clientFs.doc(clientDb, ...segs);
+}
+
+function getCollectionRef(collectionSegments) {
+  const segs = Array.isArray(collectionSegments)
+    ? collectionSegments.map(s => String(s))
+    : String(collectionSegments).split('/').filter(Boolean);
+
+  if (sdkMode === 'admin') {
+    return adminDb.collection(segs.join('/'));
+  }
+  return clientFs.collection(clientDb, ...segs);
+}
+
+function snapExists(snap) {
+  if (!snap) return false;
+  return typeof snap.exists === 'function' ? snap.exists() : Boolean(snap.exists);
+}
+
+// ── PRIMITIVAS UNIFICADAS (ADMIN + CLIENT FALLBACK) ──
+
+async function getDocData(pathSegments) {
+  const ref = getDocRef(pathSegments);
+  const snap = sdkMode === 'admin' ? await ref.get() : await clientFs.getDoc(ref);
+  if (!snapExists(snap)) return null;
+  return { _docId: snap.id, ...snap.data() };
+}
+
+async function setDocData(pathSegments, data, options = { merge: true }) {
+  const ref = getDocRef(pathSegments);
+  const payload = translateWritePayload(data);
+  if (sdkMode === 'admin') {
+    await ref.set(payload, options);
+  } else {
+    await clientFs.setDoc(ref, payload, options);
+  }
+  return true;
+}
+
+async function updateDocData(pathSegments, data) {
+  const ref = getDocRef(pathSegments);
+  const payload = translateWritePayload(data);
+  if (sdkMode === 'admin') {
+    await ref.update(payload);
+  } else {
+    await clientFs.updateDoc(ref, payload);
+  }
+  return true;
+}
+
+async function deleteDocData(pathSegments) {
+  const ref = getDocRef(pathSegments);
+  if (sdkMode === 'admin') {
+    await ref.delete();
+  } else {
+    await clientFs.deleteDoc(ref);
+  }
+  return true;
+}
+
+async function queryCollection(collectionSegments, filters = []) {
+  const colRef = getCollectionRef(collectionSegments);
+
+  if (sdkMode === 'admin') {
+    let q = colRef;
+    for (const [field, op, val] of filters) {
+      q = q.where(field, op, val);
+    }
+    const snap = await q.get();
+    const docs = [];
+    snap.forEach(docSnap => {
+      docs.push({ _docId: docSnap.id, ...docSnap.data() });
+    });
+    return docs;
+  }
+
+  let q = colRef;
+  if (Array.isArray(filters) && filters.length > 0) {
+    const clauses = filters.map(([field, op, val]) => clientFs.where(field, op, val));
+    q = clientFs.query(colRef, ...clauses);
+  }
+  const snap = await clientFs.getDocs(q);
+  const docs = [];
+  snap.forEach(docSnap => {
+    docs.push({ _docId: docSnap.id, ...docSnap.data() });
+  });
+  return docs;
+}
+
+async function runFirestoreTransaction(updateFn) {
+  if (sdkMode === 'admin') {
+    return adminDb.runTransaction(async (tx) => {
+      const wrappedTx = {
+        async get(pathSegments) {
+          const ref = getDocRef(pathSegments);
+          const snap = await tx.get(ref);
+          return snapExists(snap) ? { _docId: snap.id, ...snap.data() } : null;
+        },
+        set(pathSegments, data, options = { merge: true }) {
+          const ref = getDocRef(pathSegments);
+          tx.set(ref, translateWritePayload(data), options);
+        },
+        update(pathSegments, data) {
+          const ref = getDocRef(pathSegments);
+          tx.update(ref, translateWritePayload(data));
+        },
+        delete(pathSegments) {
+          const ref = getDocRef(pathSegments);
+          tx.delete(ref);
+        }
+      };
+      return updateFn(wrappedTx);
+    });
+  }
+
+  return clientFs.runTransaction(clientDb, async (tx) => {
+    const wrappedTx = {
+      async get(pathSegments) {
+        const ref = getDocRef(pathSegments);
+        const snap = await tx.get(ref);
+        return snapExists(snap) ? { _docId: snap.id, ...snap.data() } : null;
+      },
+      set(pathSegments, data, options = { merge: true }) {
+        const ref = getDocRef(pathSegments);
+        tx.set(ref, translateWritePayload(data), options);
+      },
+      update(pathSegments, data) {
+        const ref = getDocRef(pathSegments);
+        tx.update(ref, translateWritePayload(data));
+      },
+      delete(pathSegments) {
+        const ref = getDocRef(pathSegments);
+        tx.delete(ref);
+      }
+    };
+    return updateFn(wrappedTx);
+  });
+}
+
+// ── PRUEBA DE CONEXIÓN ──
+
 async function testConnection() {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    if (sdkMode === 'admin') {
+      await adminDb.doc('test/connection').get();
+    } else {
+      await clientFs.getDocFromServer(clientFs.doc(clientDb, 'test', 'connection'));
+    }
     isConnected = true;
     connectionError = null;
-    console.log('✅ Conexión con Firebase Firestore verificada exitosamente.');
+    console.log(`✅ Conexión con Firebase Firestore verificada exitosamente (SDK: ${sdkMode}).`);
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration (client is offline).');
     }
-    if (error.code === 'permission-denied' || error.code === 'not-found') {
+    if (error.code === 'permission-denied' || error.code === 'not-found' || error.code === 7 || error.code === 5) {
       isConnected = true;
-      console.log('✅ Firebase Firestore accesible en la nube (código:', error.code, ').');
+      console.log(`✅ Firebase Firestore accesible en la nube (SDK: ${sdkMode}, código: ${error.code}).`);
     } else {
       connectionError = error.message;
       console.warn('⚠️ Nota sobre Firebase Firestore:', error.message);
-      if (!error.message.includes('offline')) {
+      if (!String(error.message || '').includes('offline')) {
         isConnected = true;
       }
     }
@@ -84,15 +385,11 @@ async function testConnection() {
 testConnection();
 
 // ── CRUD STORES ──
+
 async function getStores() {
   try {
-    const col = collection(db, 'stores');
-    const snapshot = await getDocs(col);
-    const stores = [];
-    snapshot.forEach(docSnap => {
-      stores.push({ id: docSnap.id, ...docSnap.data() });
-    });
-    return stores;
+    const docs = await queryCollection(['stores']);
+    return docs.map(({ _docId, ...data }) => ({ id: _docId, ...data }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'stores');
     return [];
@@ -103,17 +400,15 @@ async function getStoreByIdFromDb(storeId) {
   if (!storeId) return null;
   const cleanId = String(storeId).trim();
   try {
-    const storeRef = doc(db, 'stores', cleanId);
-    const snap = await getDoc(storeRef);
-    if (snap.exists()) {
-      return { id: snap.id, ...snap.data() };
+    const direct = await getDocData(['stores', cleanId]);
+    if (direct) {
+      const { _docId, ...data } = direct;
+      return { id: _docId, ...data };
     }
-    const col = collection(db, 'stores');
-    const q = query(col, where('subdomain', '==', cleanId));
-    const qSnap = await getDocs(q);
-    if (!qSnap.empty) {
-      const d = qSnap.docs[0];
-      return { id: d.id, ...d.data() };
+    const matches = await queryCollection(['stores'], [['subdomain', '==', cleanId]]);
+    if (matches.length > 0) {
+      const { _docId, ...data } = matches[0];
+      return { id: _docId, ...data };
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `stores/${cleanId}`);
@@ -123,8 +418,7 @@ async function getStoreByIdFromDb(storeId) {
 
 async function saveStore(store) {
   try {
-    const storeRef = doc(db, 'stores', String(store.id));
-    await setDoc(storeRef, store, { merge: true });
+    await setDocData(['stores', String(store.id)], store, { merge: true });
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `stores/${store.id}`);
@@ -134,8 +428,7 @@ async function saveStore(store) {
 
 async function deleteStore(storeId) {
   try {
-    const storeRef = doc(db, 'stores', String(storeId));
-    await deleteDoc(storeRef);
+    await deleteDocData(['stores', String(storeId)]);
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `stores/${storeId}`);
@@ -146,17 +439,16 @@ async function deleteStore(storeId) {
 async function incrementStoreAiUsage(storeId, currentPeriod, resetFirst = false) {
   if (!storeId) return false;
   try {
-    const storeRef = doc(db, 'stores', String(storeId));
     if (resetFirst) {
-      await updateDoc(storeRef, {
+      await updateDocData(['stores', String(storeId)], {
         aiPeriod: currentPeriod,
         aiGenerationsUsed: 1,
         updatedAt: new Date().toISOString()
       });
     } else {
-      await updateDoc(storeRef, {
+      await updateDocData(['stores', String(storeId)], {
         aiPeriod: currentPeriod,
-        aiGenerationsUsed: increment(1),
+        aiGenerationsUsed: incrementValue(1),
         updatedAt: new Date().toISOString()
       });
     }
@@ -168,13 +460,15 @@ async function incrementStoreAiUsage(storeId, currentPeriod, resetFirst = false)
 }
 
 // ── CRUD STORE SECRETS (PRIVATE PER-TENANT CREDENTIALS) ──
+
 async function getStoreSecret(storeId) {
   if (!storeId) return null;
   const cleanId = String(storeId).trim();
   try {
-    const secretRef = doc(db, 'store_secrets', cleanId);
-    const snap = await getDoc(secretRef);
-    return snap.exists() ? { storeId: snap.id, ...snap.data() } : null;
+    const snap = await getDocData(['store_secrets', cleanId]);
+    if (!snap) return null;
+    const { _docId, ...data } = snap;
+    return { storeId: _docId, ...data };
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `store_secrets/${cleanId}`);
     return null;
@@ -185,12 +479,15 @@ async function saveStoreSecret(storeId, secretData) {
   if (!storeId || !secretData) return false;
   const cleanId = String(storeId).trim();
   try {
-    const secretRef = doc(db, 'store_secrets', cleanId);
-    await setDoc(secretRef, {
-      ...secretData,
-      storeId: cleanId,
-      updatedAt: new Date().toISOString()
-    }, { merge: true });
+    await setDocData(
+      ['store_secrets', cleanId],
+      {
+        ...secretData,
+        storeId: cleanId,
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `store_secrets/${cleanId}`);
@@ -198,7 +495,20 @@ async function saveStoreSecret(storeId, secretData) {
   }
 }
 
-// ── CRUD PRODUCTS ──
+async function deleteStoreSecret(storeId) {
+  if (!storeId) return false;
+  const cleanId = String(storeId).trim();
+  try {
+    await deleteDocData(['store_secrets', cleanId]);
+    return true;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `store_secrets/${cleanId}`);
+    return false;
+  }
+}
+
+// ── CRUD PRODUCTS & ATOMIC STOCK TRANSACTIONS ──
+
 function sanitizeProduct(p, storeId) {
   const sId = storeId || p.storeId || 'principal';
   const prodId = String(p.id || `prod_${Date.now()}`);
@@ -233,30 +543,17 @@ function sanitizeProduct(p, storeId) {
 async function getProductsByStore(storeId) {
   const sId = storeId || 'principal';
   try {
-    // 1. Intentar leer de la subcolección dedicada de la tienda: /stores/{storeId}/products
-    const subCol = collection(db, 'stores', sId, 'products');
-    const snap = await getDocs(subCol);
-    if (!snap.empty) {
-      const items = [];
-      snap.forEach(docSnap => {
-        items.push(docSnap.data());
-      });
-      return items;
+    const subItems = await queryCollection(['stores', sId, 'products']);
+    if (subItems.length > 0) {
+      return subItems.map(({ _docId, ...data }) => ({ id: data.id || _docId, ...data }));
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, `stores/${sId}/products`);
   }
 
   try {
-    // 2. Fallback: leer de la colección /products particionada por storeId
-    const col = collection(db, 'products');
-    const q = query(col, where('storeId', '==', sId));
-    const snapshot = await getDocs(q);
-    const products = [];
-    snapshot.forEach(docSnap => {
-      products.push(docSnap.data());
-    });
-    return products;
+    const globalItems = await queryCollection(['products'], [['storeId', '==', sId]]);
+    return globalItems.map(({ _docId, ...data }) => ({ id: data.id || _docId, ...data }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'products');
     return [];
@@ -272,19 +569,15 @@ async function saveProduct(product, storeId) {
   let okSub = false;
   let okGlobal = false;
 
-  // 1. Guardar en la base de datos de cada cliente: /stores/{storeId}/products/{productId}
   try {
-    const storeProdRef = doc(db, 'stores', sId, 'products', prodId);
-    await setDoc(storeProdRef, clean, { merge: true });
+    await setDocData(['stores', sId, 'products', prodId], clean, { merge: true });
     okSub = true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `stores/${sId}/products/${prodId}`);
   }
 
-  // 2. Guardar en la colección global particionada: /products/{compositeId}
   try {
-    const globalProdRef = doc(db, 'products', compositeId);
-    await setDoc(globalProdRef, clean, { merge: true });
+    await setDocData(['products', compositeId], clean, { merge: true });
     okGlobal = true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `products/${compositeId}`);
@@ -299,22 +592,19 @@ async function deleteProduct(productId, storeId) {
   const compositeId = `${sId}__${prodId}`;
 
   try {
-    const storeProdRef = doc(db, 'stores', sId, 'products', prodId);
-    await deleteDoc(storeProdRef);
+    await deleteDocData(['stores', sId, 'products', prodId]);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `stores/${sId}/products/${prodId}`);
   }
 
   try {
-    const globalProdRef = doc(db, 'products', compositeId);
-    await deleteDoc(globalProdRef);
+    await deleteDocData(['products', compositeId]);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `products/${compositeId}`);
   }
 
   try {
-    const legacyRef = doc(db, 'products', prodId);
-    await deleteDoc(legacyRef);
+    await deleteDocData(['products', prodId]);
   } catch (_) {}
 
   return true;
@@ -333,7 +623,167 @@ async function syncAllStoreProducts(storeId, products) {
   return { ok: true, count: synced, total: products.length, storeId: sId };
 }
 
+/**
+ * Ajusta stock de productos puntuales dentro de una transacción atómica de Firestore (SEC-05).
+ * - Evita condiciones de carrera ante pagos simultáneos.
+ * - Solo lee/escribe los productos involucrados (elimina write amplification).
+ * - Para descuentos (`delta < 0`) sobre pagos ya aprobados (`allowClampToZero: true`),
+ *   registra cualquier conflicto de stock sin tirar error para no perder un pedido ya cobrado.
+ */
+async function adjustStoreProductsStockAtomic(storeId, itemDeltas, options = {}) {
+  const sId = String(storeId || 'principal').trim();
+  const { allowClampToZero = true } = options;
+  if (!Array.isArray(itemDeltas) || itemDeltas.length === 0) {
+    return { ok: true, updatedProducts: [], conflicts: [] };
+  }
+
+  // Agrupar deltas repetidos por productId
+  const aggregated = new Map();
+  for (const item of itemDeltas) {
+    if (!item || item.productId === undefined || item.productId === null) continue;
+    const prodId = String(item.productId).trim();
+    const delta = Number(item.delta) || 0;
+    if (!prodId || delta === 0) continue;
+    aggregated.set(prodId, (aggregated.get(prodId) || 0) + delta);
+  }
+
+  const entries = Array.from(aggregated.entries());
+  if (entries.length === 0) {
+    return { ok: true, updatedProducts: [], conflicts: [] };
+  }
+
+  try {
+    return await runFirestoreTransaction(async (tx) => {
+      const reads = [];
+      // 1. Todas las lecturas primero (requisito de transacciones Firestore)
+      for (const [prodId, delta] of entries) {
+        const subPath = ['stores', sId, 'products', prodId];
+        const globalPath = ['products', `${sId}__${prodId}`];
+        const subDoc = await tx.get(subPath);
+        const globalDoc = await tx.get(globalPath);
+        reads.push({ prodId, delta, subPath, globalPath, subDoc, globalDoc });
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedProducts = [];
+      const conflicts = [];
+
+      // 2. Calcular nuevos stocks y aplicar escrituras puntuales
+      for (const entry of reads) {
+        const source = entry.subDoc || entry.globalDoc;
+        if (!source) {
+          conflicts.push({
+            productId: entry.prodId,
+            reason: 'PRODUCT_NOT_FOUND',
+            delta: entry.delta
+          });
+          continue;
+        }
+
+        const currentStock = Number(source.stock !== undefined && source.stock !== null ? source.stock : 0);
+        let nextStock = currentStock + entry.delta;
+
+        if (nextStock < 0) {
+          conflicts.push({
+            productId: entry.prodId,
+            productName: source.nombre || entry.prodId,
+            requested: Math.abs(entry.delta),
+            available: currentStock,
+            reason: 'INSUFFICIENT_STOCK'
+          });
+          if (!allowClampToZero) {
+            throw new Error(`Stock insuficiente para ${source.nombre || entry.prodId} (disponible: ${currentStock})`);
+          }
+          nextStock = 0;
+        }
+
+        const patch = { stock: nextStock, updatedAt: nowIso };
+        if (entry.subDoc) {
+          tx.set(entry.subPath, patch, { merge: true });
+        }
+        if (entry.globalDoc) {
+          tx.set(entry.globalPath, patch, { merge: true });
+        }
+
+        updatedProducts.push({
+          id: entry.prodId,
+          previousStock: currentStock,
+          newStock: nextStock
+        });
+      }
+
+      return { ok: true, updatedProducts, conflicts };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `stores/${sId}/products/* (atomic stock)`);
+    return { ok: false, error: err.message, updatedProducts: [], conflicts: [] };
+  }
+}
+
+// ── WEBHOOK IDEMPOTENCY (DISTRIBUIDA EN FIRESTORE + FAST-PATH MEMORIA) ──
+
+const memoryClaimedWebhooks = new Set();
+
+function sanitizeWebhookDocId(eventKey) {
+  return String(eventKey || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_.:-]/g, '_')
+    .slice(0, 180);
+}
+
+/**
+ * Reclama de forma atómica un evento de webhook en `webhook_events/{eventKey}`.
+ * Garantiza procesamiento único entre múltiples instancias Serverless en Vercel.
+ */
+async function claimWebhookEvent(eventKey, metadata = {}) {
+  const safeId = sanitizeWebhookDocId(eventKey);
+  if (!safeId) return { claimed: true, duplicate: false };
+
+  if (memoryClaimedWebhooks.has(safeId)) {
+    return { claimed: false, duplicate: true };
+  }
+
+  try {
+    const result = await runFirestoreTransaction(async (tx) => {
+      const existing = await tx.get(['webhook_events', safeId]);
+      if (existing) {
+        return { claimed: false, duplicate: true, existing };
+      }
+      tx.set(
+        ['webhook_events', safeId],
+        {
+          eventKey: String(eventKey),
+          ...metadata,
+          claimedAt: new Date().toISOString()
+        },
+        { merge: false }
+      );
+      return { claimed: true, duplicate: false };
+    });
+    memoryClaimedWebhooks.add(safeId);
+    return result;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `webhook_events/${safeId}`);
+    // Si Firestore falla por permisos/red, evitar doble procesamiento dentro de la instancia actual
+    memoryClaimedWebhooks.add(safeId);
+    return { claimed: true, duplicate: false, fallbackMemoryOnly: true };
+  }
+}
+
+async function releaseWebhookEvent(eventKey) {
+  const safeId = sanitizeWebhookDocId(eventKey);
+  if (!safeId) return false;
+  memoryClaimedWebhooks.delete(safeId);
+  try {
+    await deleteDocData(['webhook_events', safeId]);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 // ── CRUD ORDERS (COMPOSITE TENANT ISOLATION & FULL FIELD FIDELITY) ──
+
 function getCompositeOrderDocId(storeId, orderId) {
   const cleanStore = String(storeId || 'principal').trim();
   const cleanOrder = String(orderId || '').trim().replace(/\//g, '_');
@@ -383,6 +833,10 @@ function normalizeOrderForPersistence(order, fallbackStoreId = null) {
     mpPaymentId: order.mpPaymentId || null,
     externalReference: order.externalReference || `ord_${sId}_${orderId}`,
     processedWebhookIds: Array.isArray(order.processedWebhookIds) ? order.processedWebhookIds : [],
+    stockDeducted: Boolean(order.stockDeducted),
+    stockRestored: Boolean(order.stockRestored),
+    stockConflict: Boolean(order.stockConflict),
+    customerStatsCounted: Boolean(order.customerStatsCounted),
     date: order.date || order.createdAt || nowIso,
     createdAt: order.createdAt || order.date || nowIso,
     paidAt: order.paidAt || null,
@@ -393,16 +847,13 @@ function normalizeOrderForPersistence(order, fallbackStoreId = null) {
 async function getOrdersByStore(storeId) {
   const sId = String(storeId || 'principal').trim();
   try {
-    const col = collection(db, 'orders');
-    const q = query(col, where('storeId', '==', sId));
-    const snapshot = await getDocs(q);
+    const docs = await queryCollection(['orders'], [['storeId', '==', sId]]);
     const ordersMap = new Map();
-    snapshot.forEach(docSnap => {
-      const data = docSnap.data();
+    for (const { _docId, ...data } of docs) {
       if (data && data.id) {
         ordersMap.set(String(data.id), data);
       }
-    });
+    }
     const orders = Array.from(ordersMap.values());
     orders.sort((a, b) => new Date(b.createdAt || b.date || 0) - new Date(a.createdAt || a.date || 0));
     return orders;
@@ -418,21 +869,17 @@ async function getOrderById(storeId, orderId) {
   const compositeId = getCompositeOrderDocId(sId, orderId);
 
   try {
-    // 1. Buscar primero por clave compuesta aislada por tienda
-    const compositeRef = doc(db, 'orders', compositeId);
-    const compositeSnap = await getDoc(compositeRef);
-    if (compositeSnap.exists()) {
-      const data = compositeSnap.data();
+    const compositeDoc = await getDocData(['orders', compositeId]);
+    if (compositeDoc) {
+      const { _docId, ...data } = compositeDoc;
       if (!data.storeId || String(data.storeId).toLowerCase() === sId.toLowerCase()) {
         return data;
       }
     }
 
-    // 2. Fallback para órdenes legacy guardadas por order.id directo
-    const legacyRef = doc(db, 'orders', String(orderId).replace(/\//g, '_'));
-    const legacySnap = await getDoc(legacyRef);
-    if (legacySnap.exists()) {
-      const data = legacySnap.data();
+    const legacyDoc = await getDocData(['orders', String(orderId).replace(/\//g, '_')]);
+    if (legacyDoc) {
+      const { _docId, ...data } = legacyDoc;
       if (!data.storeId || String(data.storeId).toLowerCase() === sId.toLowerCase()) {
         return data;
       }
@@ -447,11 +894,16 @@ async function getOrderByExternalReference(storeId, externalReference) {
   if (!externalReference) return null;
   const sId = String(storeId || 'principal').trim();
   try {
-    const col = collection(db, 'orders');
-    const q = query(col, where('storeId', '==', sId), where('externalReference', '==', String(externalReference)));
-    const snap = await getDocs(q);
-    if (!snap.empty) {
-      return snap.docs[0].data();
+    const docs = await queryCollection(
+      ['orders'],
+      [
+        ['storeId', '==', sId],
+        ['externalReference', '==', String(externalReference)]
+      ]
+    );
+    if (docs.length > 0) {
+      const { _docId, ...data } = docs[0];
+      return data;
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `orders?externalReference=${externalReference}`);
@@ -464,8 +916,7 @@ async function saveOrder(order, fallbackStoreId = null) {
   const normalized = normalizeOrderForPersistence(order, fallbackStoreId);
   const compositeId = getCompositeOrderDocId(normalized.storeId, normalized.id);
   try {
-    const orderRef = doc(db, 'orders', compositeId);
-    await setDoc(orderRef, normalized, { merge: true });
+    await setDocData(['orders', compositeId], normalized, { merge: true });
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `orders/${compositeId}`);
@@ -477,13 +928,16 @@ async function updateOrder(orderId, updates, storeId = null) {
   const sId = storeId || (updates && updates.storeId) || 'principal';
   const compositeId = getCompositeOrderDocId(sId, orderId);
   try {
-    const orderRef = doc(db, 'orders', compositeId);
-    await setDoc(orderRef, {
-      ...updates,
-      id: String(orderId),
-      storeId: String(sId),
-      updatedAt: new Date().toISOString()
-    }, { merge: true });
+    await setDocData(
+      ['orders', compositeId],
+      {
+        ...updates,
+        id: String(orderId),
+        storeId: String(sId),
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `orders/${compositeId}`);
@@ -491,9 +945,6 @@ async function updateOrder(orderId, updates, storeId = null) {
   }
 }
 
-/**
- * Actualiza una orden de manera consistente e idempotente (para Webhooks y confirmaciones de pago)
- */
 async function updateOrderIdempotent(storeId, orderId, updates, webhookEventKey = null) {
   const existing = await getOrderById(storeId, orderId);
   const baseOrder = existing || { id: orderId, storeId };
@@ -520,7 +971,7 @@ async function updateOrderIdempotent(storeId, orderId, updates, webhookEventKey 
 async function deleteOrder(orderId, storeId = 'principal') {
   const compositeId = getCompositeOrderDocId(storeId, orderId);
   try {
-    await deleteDoc(doc(db, 'orders', compositeId));
+    await deleteDocData(['orders', compositeId]);
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `orders/${compositeId}`);
@@ -529,25 +980,46 @@ async function deleteOrder(orderId, storeId = 'principal') {
 }
 
 // ── FIREBASE STORAGE: MULTI-TENANT PRODUCT IMAGES ──
-/**
- * Sube una imagen de producto al bucket de Firebase Storage bajo:
- * stores/{storeId}/products/{filename}
- */
+
 async function uploadStoreProductImage({ storeId, filename, buffer, contentType = 'image/webp' }) {
   const cleanStoreId = String(storeId || 'principal').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
   const cleanFilename = String(filename || `prod_${Date.now()}.webp`).replace(/[^a-zA-Z0-9._-]/g, '_');
   const storagePath = `stores/${cleanStoreId}/products/${cleanFilename}`;
 
   try {
-    const fileRef = storageRef(storage, storagePath);
-    const snapshot = await uploadBytes(fileRef, buffer, {
+    if (sdkMode === 'admin' && adminStorage) {
+      const bucketName = process.env.FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket;
+      const bucket = adminStorage.bucket(bucketName);
+      const file = bucket.file(storagePath);
+      const downloadToken = crypto.randomUUID();
+      await file.save(buffer, {
+        metadata: {
+          contentType,
+          metadata: {
+            storeId: cleanStoreId,
+            uploadedAt: new Date().toISOString(),
+            firebaseStorageDownloadTokens: downloadToken
+          }
+        }
+      });
+      const downloadUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(storagePath)}?alt=media&token=${downloadToken}`;
+      return {
+        ok: true,
+        storage: 'firebase_storage_admin',
+        path: storagePath,
+        url: downloadUrl
+      };
+    }
+
+    const fileRef = clientSt.ref(clientStorage, storagePath);
+    const snapshot = await clientSt.uploadBytes(fileRef, buffer, {
       contentType,
       customMetadata: {
         storeId: cleanStoreId,
         uploadedAt: new Date().toISOString()
       }
     });
-    const downloadUrl = await getDownloadURL(snapshot.ref);
+    const downloadUrl = await clientSt.getDownloadURL(snapshot.ref);
     return {
       ok: true,
       storage: 'firebase_storage',
@@ -565,15 +1037,15 @@ async function uploadStoreProductImage({ storeId, filename, buffer, contentType 
 }
 
 // ── AUDIT AI LOGS ──
+
 async function logAITryOn(logData) {
   try {
     const logId = `log_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
-    const logRef = doc(db, 'ai_logs', logId);
-    await setDoc(logRef, {
+    await setDocData(['ai_logs', logId], {
       id: logId,
       ...logData,
       timestamp: new Date().toISOString()
-    });
+    }, { merge: false });
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, 'ai_logs');
@@ -582,16 +1054,20 @@ async function logAITryOn(logData) {
 }
 
 // ── STORE OWNERS (ADMIN USERS) ──
+
 async function saveStoreOwner(owner) {
   if (!owner || (!owner.uid && !owner.email)) return false;
   const docId = String(owner.uid || owner.email).trim().replace(/\//g, '_');
   try {
-    const ref = doc(db, 'store_owners', docId);
-    await setDoc(ref, {
-      ...owner,
-      uid: owner.uid || docId,
-      updatedAt: new Date().toISOString()
-    }, { merge: true });
+    await setDocData(
+      ['store_owners', docId],
+      {
+        ...owner,
+        uid: owner.uid || docId,
+        updatedAt: new Date().toISOString()
+      },
+      { merge: true }
+    );
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `store_owners/${docId}`);
@@ -601,9 +1077,10 @@ async function saveStoreOwner(owner) {
 
 async function getStoreOwner(uid) {
   try {
-    const ref = doc(db, 'store_owners', uid);
-    const snap = await getDoc(ref);
-    return snap.exists() ? snap.data() : null;
+    const data = await getDocData(['store_owners', String(uid)]);
+    if (!data) return null;
+    const { _docId, ...rest } = data;
+    return rest;
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `store_owners/${uid}`);
     return null;
@@ -614,12 +1091,28 @@ module.exports = {
   db,
   app,
   storage,
+  sdkMode,
+  isAdminSdk: () => sdkMode === 'admin',
+  SERVER_TIMESTAMP,
+  DELETE_FIELD,
+  incrementValue,
+  getDocData,
+  setDocData,
+  updateDocData,
+  deleteDocData,
+  queryCollection,
+  runFirestoreTransaction,
+  adjustStoreProductsStockAtomic,
+  claimWebhookEvent,
+  releaseWebhookEvent,
   testConnection,
   handleFirestoreError,
   isConnected: () => isConnected,
   getConnectionStatus: () => ({
     isConnected,
     connectionError,
+    sdkMode,
+    isAdminSdk: sdkMode === 'admin',
     databaseId: firebaseConfig.firestoreDatabaseId,
     storageBucket: firebaseConfig.storageBucket
   }),
@@ -630,6 +1123,7 @@ module.exports = {
   incrementStoreAiUsage,
   getStoreSecret,
   saveStoreSecret,
+  deleteStoreSecret,
   getProductsByStore,
   saveProduct,
   deleteProduct,

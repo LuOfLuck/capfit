@@ -1,11 +1,12 @@
 /**
- * CAPFIT — Suscripciones: Catálogo de Planes, Cálculo ARS, Validación de Nivel y Estado Reactivo
+ * CAPFIT — Suscripciones: Catálogo de Planes (consumido desde /api/plans),
+ * Cálculo ARS, Validación de Nivel y Estado Reactivo (SUB-01, SUB-04)
  */
 
 (() => {
   'use strict';
 
-  const TASA_CAMBIO_DEFAULT = 1800; // 1 USD = $1.800 ARS redondeado
+  const TASA_CAMBIO_DEFAULT = 1800; // 1 USD = $1.800 ARS
 
   const NIVELES_JERARQUIA = {
     free: 0,
@@ -15,11 +16,13 @@
     enterprise: 4
   };
 
+  // Respaldo alineado exactamente con src/tenants/plans.js (usado solo antes de cargar /api/plans)
   const CATALOGO_BASE_PLANES = [
     {
       id: 'free',
       name: 'FREE',
       price_monthly_usd: 0,
+      price_monthly_ars: 0,
       generations_per_month: 20,
       badge: 'Prueba Inicial',
       badgeColor: '#64748b',
@@ -27,9 +30,9 @@
       popular: false,
       features: [
         '20 generaciones de IA por mes',
-        'Probador virtual de gorras y accesorios',
+        'Probador virtual estándar (con marca CapFit)',
+        'Catálogo básico de productos',
         'Sin tarjeta de crédito requerida',
-        'Catálogo de productos activo',
         'Activación inmediata'
       ]
     },
@@ -37,6 +40,7 @@
       id: 'starter',
       name: 'STARTER',
       price_monthly_usd: 10,
+      price_monthly_ars: 18000,
       generations_per_month: 150,
       badge: 'Emprendedores',
       badgeColor: '#0284c7',
@@ -44,64 +48,76 @@
       popular: false,
       features: [
         '150 generaciones de IA por mes',
-        'Probador virtual interactivo HD',
-        'Sin marca de agua CapFit en fotos',
-        'Soporte estándar por correo y WhatsApp',
-        'Cancelación con 1 clic en Mercado Pago'
+        'Probador virtual estándar (con marca CapFit)',
+        'Catálogo completo y cobros directos con Mercado Pago',
+        'Soporte estándar por correo electrónico',
+        'Cancelación en 1 clic sin penalización'
       ]
     },
     {
       id: 'growth',
       name: 'GROWTH',
       price_monthly_usd: 20,
-      generations_per_month: 400,
+      price_monthly_ars: 36000,
+      generations_per_month: 350,
       badge: 'MÁS POPULAR',
       badgeColor: '#10b981',
-      tagline: 'Nuestra opción más elegida: potencia tu marca con branding propio e integraciones.',
+      tagline: 'Nuestra opción más elegida: calidad HD y branding propio sin marca de agua CapFit.',
       popular: true,
       features: [
-        '400 generaciones de IA por mes',
-        'Personalización de colores y marca',
+        '350 generaciones de IA por mes (Calidad HD)',
+        'Sin marca de agua CapFit (branding personalizado)',
         'Panel de métricas y conversiones',
-        'Integración con catálogo TiendaNube',
-        'Soporte prioritario por WhatsApp'
+        'Integración avanzada de catálogo',
+        'Soporte prioritario'
       ]
     },
     {
       id: 'pro',
       name: 'PRO',
       price_monthly_usd: 50,
-      generations_per_month: 1500,
+      price_monthly_ars: 90000,
+      generations_per_month: 1000,
       badge: 'Marcas Líderes',
       badgeColor: '#8b5cf6',
-      tagline: 'Alto volumen y herramientas avanzadas para marcas y tiendas consolidadas.',
+      tagline: 'Alto volumen HD y herramientas avanzadas para marcas y tiendas consolidadas.',
       popular: false,
       features: [
-        '1.500 generaciones de IA por mes',
-        'Marca de agua personalizada de tu marca',
+        '1.000 generaciones de IA por mes (Calidad HD)',
+        'Sin branding CapFit + marca de agua propia',
         'Analytics avanzado de engagement con IA',
-        'Acceso a API de probador y webhooks',
-        'Soporte técnico preferencial 24/7'
+        'Acceso a API y webhooks',
+        'Soporte técnico preferencial'
       ]
     },
     {
       id: 'enterprise',
       name: 'ENTERPRISE',
       price_monthly_usd: 200,
-      generations_per_month: 6000,
+      price_monthly_ars: 360000,
+      generations_per_month: 4000,
       badge: 'Gran Escala',
       badgeColor: '#0f172a',
-      tagline: 'Infraestructura dedicada, máxima prioridad y acuerdos de nivel de servicio (SLA).',
+      tagline: 'Infraestructura dedicada, 4.000 generaciones HD/mes y acuerdos de nivel de servicio (SLA).',
       popular: false,
       features: [
-        '6.000 generaciones de IA por mes',
-        'Generaciones adicionales a tarifa mayorista',
-        'Account Manager asignado para tu tienda',
-        'Integraciones a medida y soporte de ingeniería',
-        'SLA 99.9% de disponibilidad garantizada'
+        '4.000 generaciones de IA por mes (Calidad HD)',
+        'Tarifa mayorista para cupos adicionales',
+        'Account Manager dedicado para tu tienda',
+        'Integraciones a medida y SLA 99.9%',
+        'Soporte prioritario 24/7'
       ]
     }
   ];
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
 
   // Estado reactivo compartido (se muta in-place para mantener la referencia estable)
   const estado = {
@@ -110,6 +126,11 @@
     storeId: 'principal',
     storeData: null,
     planActualId: 'free',
+    estadoSuscripcion: 'active',
+    subscriptionExpiresAt: null,
+    gracePeriodEndsAt: null,
+    pendingPlanId: null,
+    subscriptionAccess: null,
     nivelActual: 0,
     cuota: {
       used: 0,
@@ -134,7 +155,6 @@
     });
   }
 
-  // ── Cálculo de planes en ARS ──
   function calcularPrecioEnPesos(precioUSD, tasa = estado.tasaCambioARS || TASA_CAMBIO_DEFAULT) {
     if (!precioUSD || precioUSD <= 0) return 0;
     return Math.round(Number(precioUSD) * Number(tasa));
@@ -146,18 +166,35 @@
     return '$' + num.toLocaleString('es-AR');
   }
 
-  function calcularPlanesEnPesos(tasa = estado.tasaCambioARS || TASA_CAMBIO_DEFAULT) {
-    return CATALOGO_BASE_PLANES.map(plan => {
-      const precioARS = calcularPrecioEnPesos(plan.price_monthly_usd, tasa);
-      return {
-        ...plan,
-        price_monthly_ars: precioARS,
-        price_formatted_ars: precioARS === 0 ? 'Gratis' : formatearMonedaARS(precioARS),
-        price_formatted_usd: `US$ ${plan.price_monthly_usd}`,
-        exchange_rate: tasa,
-        tierLevel: NIVELES_JERARQUIA[plan.id] ?? 0
-      };
-    });
+  function normalizePlanItem(plan, tasa = estado.tasaCambioARS || TASA_CAMBIO_DEFAULT) {
+    const id = String(plan.id || 'free').toLowerCase();
+    const fallback = CATALOGO_BASE_PLANES.find(p => p.id === id) || CATALOGO_BASE_PLANES[0];
+    const usd = plan.price_monthly_usd !== undefined ? Number(plan.price_monthly_usd) : Number(fallback.price_monthly_usd || 0);
+    const precioARS = plan.price_monthly_ars !== undefined
+      ? Number(plan.price_monthly_ars)
+      : calcularPrecioEnPesos(usd, tasa);
+    const generations = Number(plan.generations_per_month || plan.aiMonthlyLimit || plan.limit || fallback.generations_per_month || 20);
+
+    return {
+      ...fallback,
+      ...plan,
+      id,
+      name: String(plan.name || fallback.name).toUpperCase(),
+      price_monthly_usd: usd,
+      price_monthly_ars: precioARS,
+      price_formatted_ars: precioARS === 0 ? 'Gratis' : formatearMonedaARS(precioARS),
+      price_formatted_usd: `US$ ${usd}`,
+      generations_per_month: generations,
+      aiMonthlyLimit: generations,
+      exchange_rate: Number(plan.exchange_rate || tasa),
+      tierLevel: plan.tierLevel !== undefined ? Number(plan.tierLevel) : (NIVELES_JERARQUIA[id] ?? 0),
+      features: Array.isArray(plan.features) && plan.features.length > 0 ? plan.features : fallback.features
+    };
+  }
+
+  function calcularPlanesEnPesos(tasa = estado.tasaCambioARS || TASA_CAMBIO_DEFAULT, sourceList = null) {
+    const base = Array.isArray(sourceList) && sourceList.length > 0 ? sourceList : CATALOGO_BASE_PLANES;
+    return base.map(plan => normalizePlanItem(plan, tasa));
   }
 
   function obtenerPlanesCalculados() {
@@ -167,7 +204,6 @@
     return estado.planes;
   }
 
-  // ── Validación del nivel del usuario ──
   function obtenerNivelUsuario(planId) {
     const cleanId = String(planId || 'free').toLowerCase();
     return NIVELES_JERARQUIA[cleanId] ?? 0;
@@ -231,7 +267,7 @@
     const remaining = Math.max(0, limit - used);
     const pct = Math.min(100, Math.round((used / Math.max(1, limit)) * 100));
 
-    let status = 'ok'; // ok | warning | danger
+    let status = 'ok';
     if (pct >= 100) status = 'danger';
     else if (pct >= 80) status = 'warning';
 
@@ -245,7 +281,6 @@
     };
   }
 
-  // ── Gestión de estado y comunicación con el servidor ──
   function getActiveStoreId() {
     const candidates = [
       (window.AdminPanel && typeof window.AdminPanel.getCurrentStoreId === 'function') ? window.AdminPanel.getCurrentStoreId() : null,
@@ -288,7 +323,7 @@
   function actualizarEstado(parcial) {
     Object.assign(estado, parcial);
     if (parcial.tasaCambioARS) {
-      estado.planes = calcularPlanesEnPesos(estado.tasaCambioARS);
+      estado.planes = calcularPlanesEnPesos(estado.tasaCambioARS, estado.planes);
     }
     if (parcial.planActualId) {
       estado.nivelActual = obtenerNivelUsuario(estado.planActualId);
@@ -313,7 +348,9 @@
 
     const storeId = getActiveStoreId();
     estado.storeId = storeId;
-    estado.planes = calcularPlanesEnPesos(estado.tasaCambioARS);
+    if (!estado.planes || estado.planes.length === 0) {
+      estado.planes = calcularPlanesEnPesos(estado.tasaCambioARS);
+    }
 
     try {
       const res = await fetch(`/api/plans?store=${encodeURIComponent(storeId)}`, {
@@ -321,11 +358,22 @@
       });
       if (res.ok) {
         const data = await res.json();
+
+        // SUB-01: Consumir siempre el catálogo oficial devuelto por el backend (/api/plans)
+        if (Array.isArray(data.plans) && data.plans.length > 0) {
+          estado.planes = calcularPlanesEnPesos(estado.tasaCambioARS, data.plans);
+        }
+
         const returnedId = String(data.storeId || '').toLowerCase();
         if (storeId !== 'principal' && returnedId === 'principal') {
           const fallbackName = (window.AdminPanel && typeof window.AdminPanel.getCurrentStoreName === 'function' && window.AdminPanel.getCurrentStoreName()) || storeId;
           estado.storeData = { ...data, storeId, storeName: fallbackName };
           estado.planActualId = 'free';
+          estado.estadoSuscripcion = 'active';
+          estado.subscriptionExpiresAt = null;
+          estado.gracePeriodEndsAt = null;
+          estado.pendingPlanId = null;
+          estado.subscriptionAccess = null;
           estado.nivelActual = 0;
           estado.cuota = {
             used: 0,
@@ -338,6 +386,11 @@
           estado.storeData = data;
           const currentPlan = (data.currentPlanId || (data.quota && data.quota.planId) || (data.quota && data.quota.plan) || 'free').toLowerCase();
           estado.planActualId = currentPlan;
+          estado.estadoSuscripcion = data.subscriptionStatus || 'active';
+          estado.subscriptionExpiresAt = data.subscriptionExpiresAt || null;
+          estado.gracePeriodEndsAt = data.gracePeriodEndsAt || null;
+          estado.pendingPlanId = data.pendingPlanId || null;
+          estado.subscriptionAccess = data.subscriptionAccess || null;
           estado.nivelActual = obtenerNivelUsuario(currentPlan);
 
           if (data.quota) {
@@ -366,6 +419,7 @@
 
   window._CapfitSuscripcion = {
     estado,
+    escapeHtml,
     calcularPrecioEnPesos,
     formatearMonedaARS,
     calcularPlanesEnPesos,

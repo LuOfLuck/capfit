@@ -62,6 +62,48 @@ function writeStoreProducts(storeId, products) {
   return Promise.resolve([]);
 }
 
+/**
+ * Guarda un único producto en caché y en Firestore con await (evita reescribir todo el catálogo).
+ */
+async function saveSingleStoreProduct(storeId, product) {
+  const sId = storeId || 'principal';
+  if (!product || product.id === undefined || product.id === null) return null;
+  const prodId = String(product.id);
+  const current = [...(cachedProducts.get(sId) || [])];
+  const idx = current.findIndex(p => String(p.id) === prodId);
+  const nextProd = { ...product, id: prodId, storeId: sId };
+  if (idx >= 0) current[idx] = nextProd;
+  else current.push(nextProd);
+  cachedProducts.set(sId, current);
+  productsLastSyncAt.set(sId, Date.now());
+  if (FirebaseDb && typeof FirebaseDb.saveProduct === 'function') {
+    await FirebaseDb.saveProduct(nextProd, sId);
+  }
+  return nextProd;
+}
+
+/**
+ * Ajusta el stock de productos específicos atómicamente en Firestore y sincroniza el caché local.
+ */
+async function adjustStoreStockAtomic(storeId, itemDeltas, options = {}) {
+  const sId = storeId || 'principal';
+  const result = await FirebaseDb.adjustStoreProductsStockAtomic(sId, itemDeltas, options);
+  if (result && result.ok && Array.isArray(result.updatedProducts) && result.updatedProducts.length > 0) {
+    const cached = [...(cachedProducts.get(sId) || [])];
+    if (cached.length > 0) {
+      const updatesById = new Map(result.updatedProducts.map(u => [String(u.id), u.newStock]));
+      for (const p of cached) {
+        if (updatesById.has(String(p.id))) {
+          p.stock = updatesById.get(String(p.id));
+        }
+      }
+      cachedProducts.set(sId, cached);
+      productsLastSyncAt.set(sId, Date.now());
+    }
+  }
+  return result;
+}
+
 function deleteStoreProduct(storeId, productId) {
   const sId = storeId || 'principal';
   let products = cachedProducts.get(sId) || [];
@@ -214,6 +256,8 @@ module.exports = {
   readStoreProducts,
   fetchStoreProductsFromDb,
   writeStoreProducts,
+  saveSingleStoreProduct,
+  adjustStoreStockAtomic,
   deleteStoreProduct,
   syncStoreProductsToFirestore,
   readStoreOrders,

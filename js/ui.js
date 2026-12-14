@@ -246,11 +246,12 @@
     // Update Summary
     const subtotal = Cart.getSubtotal();
     const remainingForFreeShipping = Cart.getFreeShippingRemaining();
-    const isFreeShipping = remainingForFreeShipping === 0;
+    const shippingCost = Cart.getShippingCost();
+    const isFreeShipping = shippingCost === 0;
 
     if (summarySubtotal) summarySubtotal.textContent = Catalogo.formatPrecio(subtotal);
-    if (summaryShipping) summaryShipping.textContent = isFreeShipping ? 'Gratis' : '$3.500';
-    if (summaryTotal) summaryTotal.textContent = Catalogo.formatPrecio(subtotal + (isFreeShipping ? 0 : 3500));
+    if (summaryShipping) summaryShipping.textContent = isFreeShipping ? 'Gratis' : Catalogo.formatPrecio(shippingCost);
+    if (summaryTotal) summaryTotal.textContent = Catalogo.formatPrecio(Cart.getTotal());
 
     // Update Free Shipping Banner
     const freeShippingProgressFill = document.getElementById('free-shipping-progress-fill');
@@ -426,10 +427,15 @@
     // Init animations
     window.initScrollAnimations();
 
-    // Listen to Cart updates
+    // Listen to Cart updates & Store shipping config sync
     Cart.on('cart:updated', () => {
       renderCartView();
     });
+    if (window.Store && typeof window.Store.on === 'function') {
+      window.Store.on('store:synced', () => {
+        renderCartView();
+      });
+    }
   });
 
   // Checkout modal / Mercado Pago integration
@@ -443,7 +449,7 @@
     if (window.MercadoPagoGateway) {
       window.MercadoPagoGateway.open();
     } else {
-      const totalStr = Catalogo.formatPrecio(Cart.getSubtotal() + (Cart.getFreeShippingRemaining() === 0 ? 0 : 3500));
+      const totalStr = Catalogo.formatPrecio(Cart.getTotal());
       alert(`Procesando pago con Mercado Pago por ${totalStr}...`);
     }
   };

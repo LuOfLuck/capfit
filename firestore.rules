@@ -4,6 +4,10 @@ service cloud.firestore {
 
     // =========================================================================
     // Funciones Auxiliares de Autenticación y Validación
+    // NOTA DE SEGURIDAD (SEC-03):
+    // El backend Node.js opera con Firebase Admin SDK (que omite las reglas
+    // de cliente con privilegios de servidor). Ninguna regla permite acceso
+    // anónimo (`request.auth == null`) a colecciones privadas o escrituras.
     // =========================================================================
     function isAuthenticated() {
       return request.auth != null;
@@ -18,7 +22,7 @@ service cloud.firestore {
         request.auth.token.email == 'lucasg33322@gmail.com';
     }
 
-    // Reconocimiento de Dueño de Tienda (Opción A):
+    // Reconocimiento de Dueño de Tienda:
     // 1. SuperAdmin
     // 2. Custom Claim de Firebase Auth (storeId)
     // 3. Documento Global de Usuario users/{uid} con storeId en su array 'ownedStores'
@@ -36,21 +40,31 @@ service cloud.firestore {
       return !('adminUsername' in data) && !('adminPassword' in data);
     }
 
-    // Inmutabilidad de campos financieros y de cuota para no-SuperAdmins
+    // Inmutabilidad de campos financieros, de suscripción, pagos y propiedad para no-SuperAdmins
     function quotaFieldsUnchanged() {
-      return request.resource.data.plan == resource.data.plan &&
-        request.resource.data.aiMonthlyLimit == resource.data.aiMonthlyLimit &&
-        request.resource.data.aiGenerationsUsed == resource.data.aiGenerationsUsed &&
-        request.resource.data.aiPeriod == resource.data.aiPeriod;
+      return request.resource.data.get('plan', '') == resource.data.get('plan', '') &&
+        request.resource.data.get('planId', '') == resource.data.get('planId', '') &&
+        request.resource.data.get('aiMonthlyLimit', 0) == resource.data.get('aiMonthlyLimit', 0) &&
+        request.resource.data.get('aiGenerationsUsed', 0) == resource.data.get('aiGenerationsUsed', 0) &&
+        request.resource.data.get('aiPeriod', '') == resource.data.get('aiPeriod', '') &&
+        request.resource.data.get('subscriptionStatus', '') == resource.data.get('subscriptionStatus', '') &&
+        request.resource.data.get('subscriptionId', null) == resource.data.get('subscriptionId', null) &&
+        request.resource.data.get('preapprovalId', null) == resource.data.get('preapprovalId', null) &&
+        request.resource.data.get('subscriptionExpiresAt', null) == resource.data.get('subscriptionExpiresAt', null) &&
+        request.resource.data.get('gracePeriodEndsAt', null) == resource.data.get('gracePeriodEndsAt', null) &&
+        request.resource.data.get('mpConnected', false) == resource.data.get('mpConnected', false) &&
+        request.resource.data.get('mpLiveMode', false) == resource.data.get('mpLiveMode', false) &&
+        request.resource.data.get('mpUserId', null) == resource.data.get('mpUserId', null) &&
+        request.resource.data.get('ownerUid', null) == resource.data.get('ownerUid', null) &&
+        request.resource.data.get('ownerEmail', '') == resource.data.get('ownerEmail', '');
     }
 
     // =========================================================================
     // 1. Colección Privada de Secretos de Tienda: store_secrets/{storeId}
+    // Exclusiva de servidor (Firebase Admin SDK). Bloqueo total a clientes.
     // =========================================================================
     match /store_secrets/{storeId} {
-      // Las credenciales en store_secrets se almacenan hasheadas (scrypt_v1) y cifradas (AES-256-GCM enc_v1).
-      // Accesible por el backend Node.js (request.auth == null) y por SuperAdmin.
-      allow read, write: if isSuperAdmin() || request.auth == null;
+      allow read, write: if false;
     }
 
     // =========================================================================
@@ -61,24 +75,20 @@ service cloud.firestore {
 
       allow create: if hasNoExposedCredentials(request.resource.data) &&
         request.resource.data.name is string &&
-        request.resource.data.subdomain is string && (
-          isSuperAdmin() ||
-          request.auth == null ||
-          (isAuthenticated() && request.resource.data.ownerUid == request.auth.uid)
-        );
+        request.resource.data.subdomain is string &&
+        isSuperAdmin();
 
       allow update: if hasNoExposedCredentials(request.resource.data) && (
         isSuperAdmin() ||
-        request.auth == null ||
         (isStoreOwner(storeId) && quotaFieldsUnchanged()) ||
         (isAuthenticated() && resource.data.ownerUid == request.auth.uid && quotaFieldsUnchanged())
       );
 
-      allow delete: if isSuperAdmin() || request.auth == null;
+      allow delete: if isSuperAdmin();
 
       match /products/{productId} {
         allow read: if true;
-        allow write: if isStoreOwner(storeId) || request.auth == null;
+        allow write: if isStoreOwner(storeId);
       }
     }
 
@@ -87,83 +97,91 @@ service cloud.firestore {
     // =========================================================================
     match /products/{productId} {
       allow read: if true;
-      allow write: if request.auth == null ||
+      allow write: if isAuthenticated() && (
         (resource != null && isStoreOwner(resource.data.storeId)) ||
-        (request.resource != null && isStoreOwner(request.resource.data.storeId));
+        (request.resource != null && isStoreOwner(request.resource.data.storeId))
+      );
     }
 
     // =========================================================================
     // 4. Colección Global de Usuarios (CapFit ID): users/{uid}
     // =========================================================================
     match /users/{uid} {
-      allow read: if isSelf(uid) || isSuperAdmin() || request.auth == null;
-      allow create: if (isSelf(uid) && !('ownedStores' in request.resource.data)) || isSuperAdmin() || request.auth == null;
-      allow update: if (isSelf(uid) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['ownedStores'])) || isSuperAdmin() || request.auth == null;
-      allow delete: if isSelf(uid) || isSuperAdmin() || request.auth == null;
+      allow read: if isSelf(uid) || isSuperAdmin();
+      allow create: if (isSelf(uid) && !('ownedStores' in request.resource.data) && !('role' in request.resource.data)) || isSuperAdmin();
+      allow update: if (isSelf(uid) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['ownedStores', 'role'])) || isSuperAdmin();
+      allow delete: if isSelf(uid) || isSuperAdmin();
     }
 
     // =========================================================================
     // 5. Relación Cliente-Tienda: store_customers/{relationId} (${storeId}_${uid})
     // =========================================================================
     match /store_customers/{relationId} {
-      allow read: if (isAuthenticated() && (resource.data.userId == request.auth.uid || isStoreOwner(resource.data.storeId))) || request.auth == null;
-      allow create, update: if (isAuthenticated() && request.resource.data.userId == request.auth.uid) || request.auth == null;
-      allow delete: if isSuperAdmin() || request.auth == null;
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        isStoreOwner(resource.data.storeId)
+      );
+      allow create, update: if isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid &&
+        !request.resource.data.diff(resource != null ? resource.data : {}).affectedKeys().hasAny(['stats']);
+      allow delete: if isSuperAdmin();
     }
 
     // =========================================================================
     // 6. Historial de Generaciones IA: try_on_generations/{genId}
+    // Escritura exclusiva de servidor (Firebase Admin SDK).
     // =========================================================================
     match /try_on_generations/{genId} {
-      allow read: if (isAuthenticated() && (resource.data.userId == request.auth.uid || isStoreOwner(resource.data.storeId))) || request.auth == null;
-      allow write: if request.auth == null;
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        isStoreOwner(resource.data.storeId)
+      );
+      allow write: if false;
     }
 
     // =========================================================================
     // 7. Colección de Órdenes: orders/{orderId}
+    // Creación y mutación de órdenes/pagos exclusivas del servidor (Admin SDK).
     // =========================================================================
     match /orders/{orderId} {
-      allow read: if (isAuthenticated() && (resource.data.userId == request.auth.uid || isStoreOwner(resource.data.storeId))) || request.auth == null;
-
-      allow create: if request.resource.data.storeId is string && (
-        request.auth == null ||
-        (
-          request.resource.data.status == 'pending' &&
-          (
-            (request.resource.data.totalAmount is number && request.resource.data.totalAmount > 0) ||
-            (request.resource.data.total is number && request.resource.data.total > 0)
-          )
-        )
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        isStoreOwner(resource.data.storeId)
       );
-
-      allow update: if request.auth == null || isStoreOwner(resource.data.storeId);
-      allow delete: if isSuperAdmin() || request.auth == null;
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
     // 8. Colección de Analíticas: analytics_events/{eventId}
     // =========================================================================
     match /analytics_events/{eventId} {
-      allow read: if request.auth == null || isStoreOwner(resource.data.storeId);
-      allow create: if request.resource.data.storeId is string;
-      allow update, delete: if isSuperAdmin() || request.auth == null;
+      allow read: if isStoreOwner(resource.data.storeId);
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
     // 9. Colección de Logs IA: ai_logs/{logId}
     // =========================================================================
     match /ai_logs/{logId} {
-      allow read: if request.auth == null || isStoreOwner(resource.data.storeId);
-      allow create: if true;
-      allow update, delete: if isSuperAdmin() || request.auth == null;
+      allow read: if isStoreOwner(resource.data.storeId);
+      allow create, update, delete: if false;
     }
 
     // =========================================================================
     // 10. Dueños de Tienda: store_owners/{ownerId}
+    // Escritura exclusiva de servidor (Admin SDK) o SuperAdmin para prevenir escalación de privilegios.
     // =========================================================================
     match /store_owners/{ownerId} {
-      allow read: if request.auth == null || (isAuthenticated() && (request.auth.uid == ownerId || isSuperAdmin()));
-      allow write: if request.auth == null || isSuperAdmin() || (isAuthenticated() && request.auth.uid == ownerId);
+      allow read: if isAuthenticated() && (request.auth.uid == ownerId || isSuperAdmin());
+      allow write: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 11. Eventos Idempotentes de Webhooks: webhook_events/{eventId}
+    // Exclusiva de servidor (Admin SDK).
+    // =========================================================================
+    match /webhook_events/{eventId} {
+      allow read, write: if false;
     }
   }
 }

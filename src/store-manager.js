@@ -5,8 +5,6 @@
  */
 
 const FirebaseDb = require('./firebase-db');
-const { db } = FirebaseDb;
-const { doc, setDoc, deleteDoc, serverTimestamp, deleteField } = require('firebase/firestore');
 
 const {
   PLAN_CONFIG,
@@ -14,6 +12,7 @@ const {
   defaultPrincipal,
   getCurrentAiPeriod,
   getCurrentPeriod,
+  getPlanDetailsStrict,
   getPlanDetails,
   getPlanConfig,
   getPlansCatalog,
@@ -66,6 +65,8 @@ const {
   readStoreProducts,
   fetchStoreProductsFromDb,
   writeStoreProducts,
+  saveSingleStoreProduct,
+  adjustStoreStockAtomic,
   deleteStoreProduct,
   syncStoreProductsToFirestore,
   readStoreOrders,
@@ -84,6 +85,49 @@ let isInitialized = false;
 let initPromise = null;
 
 /**
+ * Normaliza un documento de Firestore preservando TODOS los campos de suscripción y pagos MP (PAY-01).
+ */
+function hydrateStoreFromDbDoc(st) {
+  const planDefaults = getPlanDetails(st.plan || st.planId || 'Starter');
+  const resolvedSubdomain = st.subdomain || st.id;
+  return sanitizePublicStore({
+    ...st,
+    id: st.id,
+    subdomain: resolvedSubdomain,
+    fullDomain: st.fullDomain || `${resolvedSubdomain}.capfit.store`,
+    name: st.name || `Tienda ${st.id}`,
+    tagline: st.tagline || '',
+    ownerEmail: st.ownerEmail || `admin@${resolvedSubdomain}.shop`,
+    ownerUid: st.ownerUid || null,
+    plan: st.plan || planDefaults.id,
+    planId: st.planId || st.plan || planDefaults.id,
+    about: st.about || null,
+    sections: st.sections || null,
+    aiMonthlyLimit: st.aiMonthlyLimit !== undefined ? Number(st.aiMonthlyLimit) : planDefaults.aiMonthlyLimit,
+    aiGenerationsUsed: st.aiGenerationsUsed !== undefined ? Number(st.aiGenerationsUsed) : 0,
+    aiPeriod: st.aiPeriod || getCurrentAiPeriod(),
+    brandColor: st.brandColor || '#111111',
+    createdAt: st.createdAt || new Date().toISOString(),
+    active: st.active !== undefined ? Boolean(st.active) : true,
+    subscriptionStatus: st.subscriptionStatus || 'active',
+    subscriptionId: st.subscriptionId !== undefined ? st.subscriptionId : null,
+    preapprovalId: st.preapprovalId !== undefined ? st.preapprovalId : null,
+    pendingPreapprovalId: st.pendingPreapprovalId !== undefined ? st.pendingPreapprovalId : null,
+    pendingPlanId: st.pendingPlanId !== undefined ? st.pendingPlanId : null,
+    subscribedAt: st.subscribedAt !== undefined ? st.subscribedAt : null,
+    payerEmail: st.payerEmail !== undefined ? st.payerEmail : null,
+    subscriptionExpiresAt: st.subscriptionExpiresAt !== undefined ? st.subscriptionExpiresAt : null,
+    gracePeriodEndsAt: st.gracePeriodEndsAt !== undefined ? st.gracePeriodEndsAt : null,
+    mpConnected: Boolean(st.mpConnected),
+    mpConnectionMode: st.mpConnectionMode || null,
+    mpAccountLabel: st.mpAccountLabel || null,
+    mpLiveMode: Boolean(st.mpLiveMode),
+    mpUserId: st.mpUserId !== undefined ? st.mpUserId : null,
+    mpConnectedAt: st.mpConnectedAt || null
+  });
+}
+
+/**
  * Inicializa y sincroniza tiendas, productos y órdenes desde Firestore
  */
 async function init() {
@@ -98,26 +142,11 @@ async function init() {
 
       const dbStores = await FirebaseDb.getStores();
       if (Array.isArray(dbStores) && dbStores.length > 0) {
+        const now = Date.now();
         dbStores.forEach(st => {
-          const sanitized = sanitizePublicStore({
-            id: st.id,
-            subdomain: st.subdomain || st.id,
-            fullDomain: st.fullDomain || `${st.subdomain || st.id}.capfit.store`,
-            name: st.name || `Tienda ${st.id}`,
-            tagline: st.tagline || '',
-            ownerEmail: st.ownerEmail || `admin@${st.subdomain || st.id}.shop`,
-            ownerUid: st.ownerUid || null,
-            plan: st.plan || 'Starter',
-            about: st.about || null,
-            sections: st.sections || null,
-            aiMonthlyLimit: st.aiMonthlyLimit !== undefined ? Number(st.aiMonthlyLimit) : 150,
-            aiGenerationsUsed: st.aiGenerationsUsed !== undefined ? Number(st.aiGenerationsUsed) : 0,
-            aiPeriod: st.aiPeriod || getCurrentAiPeriod(),
-            brandColor: st.brandColor || '#111111',
-            createdAt: st.createdAt || new Date().toISOString(),
-            active: st.active !== undefined ? Boolean(st.active) : true
-          });
+          const sanitized = hydrateStoreFromDbDoc(st);
           storesCache.set(sanitized.id, sanitized);
+          storesLastSyncAt.set(sanitized.id, now);
         });
       }
 
@@ -216,7 +245,10 @@ async function createOrUpdateStoreWithSecrets(storeInput) {
     subscriptionStatus: storeInput.subscriptionStatus !== undefined ? storeInput.subscriptionStatus : (existing.subscriptionStatus || 'active'),
     subscriptionId: storeInput.subscriptionId !== undefined ? storeInput.subscriptionId : (existing.subscriptionId || null),
     preapprovalId: storeInput.preapprovalId !== undefined ? storeInput.preapprovalId : (existing.preapprovalId || null),
+    pendingPreapprovalId: storeInput.pendingPreapprovalId !== undefined ? storeInput.pendingPreapprovalId : (existing.pendingPreapprovalId || null),
+    pendingPlanId: storeInput.pendingPlanId !== undefined ? storeInput.pendingPlanId : (existing.pendingPlanId || null),
     subscribedAt: storeInput.subscribedAt !== undefined ? storeInput.subscribedAt : (existing.subscribedAt || null),
+    payerEmail: storeInput.payerEmail !== undefined ? storeInput.payerEmail : (existing.payerEmail || null),
     subscriptionExpiresAt: storeInput.subscriptionExpiresAt !== undefined ? storeInput.subscriptionExpiresAt : (existing.subscriptionExpiresAt || null),
     gracePeriodEndsAt: storeInput.gracePeriodEndsAt !== undefined ? storeInput.gracePeriodEndsAt : (existing.gracePeriodEndsAt || null),
     mpConnected: storeInput.mpConnected !== undefined ? Boolean(storeInput.mpConnected) : Boolean(existing.mpConnected),
@@ -226,12 +258,12 @@ async function createOrUpdateStoreWithSecrets(storeInput) {
     mpUserId: storeInput.mpUserId !== undefined ? storeInput.mpUserId : (existing.mpUserId || null),
     mpConnectedAt: storeInput.mpConnectedAt !== undefined ? storeInput.mpConnectedAt : (existing.mpConnectedAt || null),
     createdAt: existing.createdAt || new Date().toISOString(),
-    adminUsername: deleteField(),
-    adminPassword: deleteField()
+    adminUsername: FirebaseDb.DELETE_FIELD,
+    adminPassword: FirebaseDb.DELETE_FIELD
   };
 
   try {
-    await setDoc(doc(db, 'stores', storeId), publicStoreData, { merge: true });
+    await FirebaseDb.setDocData(['stores', storeId], publicStoreData, { merge: true });
   } catch (err) {
     console.warn('Error guardando store en Firestore:', err.message);
   }
@@ -255,10 +287,10 @@ async function createOrUpdateStoreWithSecrets(storeInput) {
       storeId,
       adminUsername: finalUser,
       adminPassword: hashedPass,
-      updatedAt: serverTimestamp()
+      updatedAt: FirebaseDb.SERVER_TIMESTAMP
     };
     try {
-      await setDoc(doc(db, 'store_secrets', storeId), secretData, { merge: true });
+      await FirebaseDb.setDocData(['store_secrets', storeId], secretData, { merge: true });
     } catch (err) {
       console.warn('Error guardando store_secrets en Firestore:', err.message);
     }
@@ -396,6 +428,8 @@ function updateStore(idOrData, maybeUpdates) {
   if (updates.subscriptionStatus !== undefined) s.subscriptionStatus = updates.subscriptionStatus;
   if (updates.subscriptionId !== undefined) s.subscriptionId = updates.subscriptionId;
   if (updates.preapprovalId !== undefined) s.preapprovalId = updates.preapprovalId;
+  if (updates.pendingPreapprovalId !== undefined) s.pendingPreapprovalId = updates.pendingPreapprovalId;
+  if (updates.pendingPlanId !== undefined) s.pendingPlanId = updates.pendingPlanId;
   if (updates.subscribedAt !== undefined) s.subscribedAt = updates.subscribedAt;
   if (updates.payerEmail !== undefined) s.payerEmail = updates.payerEmail;
   if (updates.subscriptionExpiresAt !== undefined) s.subscriptionExpiresAt = updates.subscriptionExpiresAt;
@@ -426,11 +460,22 @@ function updateStore(idOrData, maybeUpdates) {
   return s;
 }
 
+/**
+ * Actualiza una tienda y espera explícitamente a que la escritura en Firestore finalice (Serverless-safe: PAY-02 / SUB-06).
+ */
+async function updateStoreAndSync(idOrData, maybeUpdates) {
+  const updated = updateStore(idOrData, maybeUpdates);
+  if (updated && updated.syncPromise) {
+    await updated.syncPromise;
+  }
+  return updated;
+}
+
 async function updateStorePlanAndQuota(storeId, planName, customLimit = null) {
   const planDetails = getPlanDetails(planName);
   const newLimit = typeof customLimit === 'number' ? customLimit : planDetails.aiMonthlyLimit;
 
-  return updateStore(storeId, {
+  return updateStoreAndSync(storeId, {
     plan: planDetails.id,
     planId: planDetails.id,
     aiMonthlyLimit: newLimit
@@ -442,8 +487,8 @@ async function deleteStore(storeId) {
     throw new Error('No se puede eliminar la tienda principal.');
   }
   try {
-    await deleteDoc(doc(db, 'stores', storeId));
-    await deleteDoc(doc(db, 'store_secrets', storeId));
+    await FirebaseDb.deleteStore(storeId);
+    await FirebaseDb.deleteStoreSecret(storeId);
   } catch (_) {}
   storesCache.delete(storeId);
   storeSecretsCache.delete(storeId);
@@ -553,19 +598,49 @@ function linkStoreOwner(arg1, arg2) {
 function getDatabaseInfo() {
   const status = FirebaseDb && typeof FirebaseDb.getConnectionStatus === 'function'
     ? FirebaseDb.getConnectionStatus()
-    : { isConnected: true, connectionError: null };
+    : { isConnected: true, connectionError: null, sdkMode: 'client', isAdminSdk: false };
 
   return {
     provider: 'Firebase Firestore',
     edition: 'Enterprise Cloud DB',
     projectId: 'capfit-6689b',
     databaseId: '(default)',
+    sdkMode: status.sdkMode || 'client',
+    isAdminSdk: Boolean(status.isAdminSdk),
     connected: status.isConnected,
     storageType: '100% Cloud Database (Firestore)',
-    collections: ['stores', 'store_secrets', 'products', 'orders', 'ai_logs', 'store_owners'],
+    collections: ['stores', 'store_secrets', 'products', 'orders', 'ai_logs', 'store_owners', 'webhook_events'],
     multiTenant: true,
     statusText: status.isConnected ? 'Conectada y Operativa' : 'Verificando enlace'
   };
+}
+
+/**
+ * Evaluación lazy sin cron extra (Vercel Free):
+ * Si una tienda canceló voluntariamente (`cancelling`) y venció su período ya abonado (`subscriptionExpiresAt`),
+ * la pasa automáticamente a plan FREE y sincroniza en Firestore (SUB-02 / Q5).
+ */
+async function reconcileStoreSubscriptionState(storeOrId) {
+  const store = typeof storeOrId === 'object' && storeOrId !== null
+    ? storeOrId
+    : getStoreById(storeOrId);
+  if (!store) return null;
+
+  const access = getStoreSubscriptionAccess(store);
+  if (access && access.needsFreeDowngrade) {
+    const freePlan = PLAN_CONFIG.Free;
+    return updateStoreAndSync(store.id, {
+      plan: freePlan.name,
+      planId: freePlan.id,
+      aiMonthlyLimit: freePlan.aiMonthlyLimit,
+      subscriptionStatus: 'active',
+      subscriptionId: 'free_tier',
+      preapprovalId: null,
+      subscriptionExpiresAt: null,
+      gracePeriodEndsAt: null
+    });
+  }
+  return store;
 }
 
 const StoreManager = {
@@ -574,6 +649,7 @@ const StoreManager = {
   defaultPrincipal,
   getCurrentAiPeriod,
   getCurrentPeriod,
+  getPlanDetailsStrict,
   getPlanDetails,
   getPlanConfig,
   getPlansCatalog,
@@ -583,6 +659,7 @@ const StoreManager = {
   init,
   ensureInitialized,
   ensureRequestStoreLoaded,
+  hydrateStoreFromDbDoc,
   sanitizePublicStore,
   getAllStores,
   getStoreById,
@@ -594,6 +671,7 @@ const StoreManager = {
   createOrUpdateStoreWithSecrets,
   createStore,
   updateStore,
+  updateStoreAndSync,
   updateStorePlanAndQuota,
   deleteStore,
   verifyStoreCredentials,
@@ -605,6 +683,7 @@ const StoreManager = {
   saveStorePaymentCredentials,
   clearStorePaymentCredentials,
   getStoreSubscriptionAccess,
+  reconcileStoreSubscriptionState,
 
   // Cuotas de IA
   checkAndDeductAiCredit,
@@ -616,6 +695,8 @@ const StoreManager = {
   readStoreProducts,
   fetchStoreProductsFromDb,
   writeStoreProducts,
+  saveSingleStoreProduct,
+  adjustStoreStockAtomic,
   deleteStoreProduct,
   syncStoreProductsToFirestore,
   readStoreOrders,

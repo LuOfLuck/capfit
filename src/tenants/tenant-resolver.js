@@ -4,8 +4,6 @@
 
 const url = require('url');
 const FirebaseDb = require('../firebase-db');
-const { db } = FirebaseDb;
-const { doc, getDoc, collection, query, where, getDocs } = require('firebase/firestore');
 const { RESERVED_SUBDOMAINS, defaultPrincipal, sanitizePublicStore } = require('./plans');
 const { CACHE_TTL_MS, storesCache, storesLastSyncAt } = require('./store-cache');
 
@@ -14,7 +12,7 @@ function getAllStores() {
 }
 
 /**
- * Consulta de tienda pública directamente desde Firestore
+ * Consulta de tienda pública directamente desde Firestore (Admin SDK / adaptador unificado)
  */
 async function getStorePublic(storeIdentifier) {
   if (!storeIdentifier) return storesCache.get('principal') || { ...defaultPrincipal };
@@ -24,21 +22,9 @@ async function getStorePublic(storeIdentifier) {
   }
 
   try {
-    const directRef = doc(db, 'stores', key);
-    const directSnap = await getDoc(directRef);
-    if (directSnap.exists()) {
-      const sanitized = sanitizePublicStore({ id: directSnap.id, ...directSnap.data() });
-      storesCache.set(sanitized.id, sanitized);
-      storesLastSyncAt.set(sanitized.id, Date.now());
-      return sanitized;
-    }
-
-    const storesCol = collection(db, 'stores');
-    const q = query(storesCol, where('subdomain', '==', key));
-    const querySnap = await getDocs(q);
-    if (!querySnap.empty) {
-      const docSnap = querySnap.docs[0];
-      const sanitized = sanitizePublicStore({ id: docSnap.id, ...docSnap.data() });
+    const dbStore = await FirebaseDb.getStoreByIdFromDb(key);
+    if (dbStore) {
+      const sanitized = sanitizePublicStore(dbStore);
       storesCache.set(sanitized.id, sanitized);
       storesLastSyncAt.set(sanitized.id, Date.now());
       return sanitized;
@@ -247,7 +233,41 @@ function getStoreSubscriptionAccess(storeOrId) {
   const DAY_MS = 24 * 60 * 60 * 1000;
   const GRACE_PERIOD_DAYS = 7;
 
-  const effectiveExpiresAt = store.subscriptionExpiresAt || store.subscriptionCurrentPeriodEnd;
+  // Cancelación voluntaria programada al fin de ciclo (SUB-02 / Q5):
+  // Mantiene acceso completo del plan pago hasta `subscriptionExpiresAt` y luego pasa a FREE sin suspender la tienda.
+  if (store.subscriptionStatus === 'cancelling') {
+    const expiresAt = store.subscriptionExpiresAt || store.subscriptionCurrentPeriodEnd || null;
+    const expiresMs = expiresAt ? new Date(expiresAt).getTime() : NaN;
+    if (!isNaN(expiresMs) && nowMs <= expiresMs) {
+      return {
+        status: 'cancelling',
+        state: 'cancelling',
+        canAccessStore: true,
+        canReceiveOrders: true,
+        canUseAiTryOn: true,
+        graceDaysRemaining: null,
+        expiresAt,
+        cancelsAt: expiresAt,
+        reason: null
+      };
+    }
+    return {
+      status: 'active',
+      state: 'active',
+      needsFreeDowngrade: true,
+      canAccessStore: true,
+      canReceiveOrders: true,
+      canUseAiTryOn: true,
+      graceDaysRemaining: null,
+      reason: null
+    };
+  }
+
+  // Planes gratuitos nunca entran en período de gracia ni suspensión por falta de pago
+  const planLower = String(store.planId || store.plan || '').toLowerCase();
+  const isFreePlan = planLower === 'free';
+
+  const effectiveExpiresAt = !isFreePlan ? (store.subscriptionExpiresAt || store.subscriptionCurrentPeriodEnd) : null;
   if (effectiveExpiresAt) {
     const expiresMs = new Date(effectiveExpiresAt).getTime();
     if (!isNaN(expiresMs) && nowMs > expiresMs) {
@@ -285,14 +305,31 @@ function getStoreSubscriptionAccess(storeOrId) {
   }
 
   if (store.subscriptionStatus === 'grace_period' || store.subscriptionStatus === 'past_due') {
+    const graceEndsMs = store.gracePeriodEndsAt ? new Date(store.gracePeriodEndsAt).getTime() : NaN;
+    if (!isNaN(graceEndsMs) && nowMs > graceEndsMs) {
+      return {
+        status: 'suspended',
+        state: 'suspended',
+        canAccessStore: false,
+        canReceiveOrders: false,
+        canUseAiTryOn: false,
+        graceDaysRemaining: 0,
+        graceEndsAt: store.gracePeriodEndsAt,
+        reason: 'El período de gracia de 7 días de la suscripción ha finalizado. La tienda se encuentra suspendida.'
+      };
+    }
+    const remainingDays = !isNaN(graceEndsMs)
+      ? Math.max(1, Math.ceil((graceEndsMs - nowMs) / DAY_MS))
+      : GRACE_PERIOD_DAYS;
     return {
       status: 'grace_period',
       state: 'grace_period',
       canAccessStore: true,
       canReceiveOrders: true,
       canUseAiTryOn: false,
-      graceDaysRemaining: 7,
-      reason: 'Suscripción en período de gracia (7 días). Las compras están habilitadas, pero las generaciones de IA están pausadas.'
+      graceDaysRemaining: remainingDays,
+      graceEndsAt: store.gracePeriodEndsAt || null,
+      reason: `Suscripción en período de gracia (${remainingDays} día(s) restantes). Las compras están habilitadas, pero las generaciones de IA están pausadas.`
     };
   }
 

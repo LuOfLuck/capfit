@@ -7,22 +7,7 @@
  * - Detección automática de Dueños de Tienda (Opción A cruzando con store_secrets y stores)
  */
 
-const {
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  collection,
-  query,
-  where,
-  getDocs,
-  serverTimestamp,
-  orderBy,
-  limit
-} = require('firebase/firestore');
-
 const FirebaseDb = require('./firebase-db');
-const { db } = FirebaseDb;
 
 // Caché de alta velocidad en memoria para respuestas inmediatas
 const usersCache = new Map();
@@ -51,10 +36,9 @@ async function getUser(uid) {
   }
 
   try {
-    const userRef = doc(db, 'users', uidStr);
-    const snap = await getDoc(userRef);
-    if (snap.exists()) {
-      const data = snap.data();
+    const snap = await FirebaseDb.getDocData(['users', uidStr]);
+    if (snap) {
+      const { _docId, ...data } = snap;
       usersCache.set(uidStr, data);
       return data;
     }
@@ -81,12 +65,11 @@ async function saveUser(uid, data) {
   usersCache.set(uidStr, merged);
 
   try {
-    const userRef = doc(db, 'users', uidStr);
-    await setDoc(userRef, merged, { merge: true });
+    await FirebaseDb.setDocData(['users', uidStr], merged, { merge: true });
     return true;
   } catch (err) {
     FirebaseDb.handleFirestoreError(err, 'write', `users/${uid}`);
-    return true; // Retornar true porque está guardado en el caché del servidor
+    return true;
   }
 }
 
@@ -101,10 +84,9 @@ async function getStoreCustomer(storeId, uid) {
   }
 
   try {
-    const relRef = doc(db, 'store_customers', relationId);
-    const snap = await getDoc(relRef);
-    if (snap.exists()) {
-      const data = snap.data();
+    const snap = await FirebaseDb.getDocData(['store_customers', relationId]);
+    if (snap) {
+      const { _docId, ...data } = snap;
       storeCustomersCache.set(relationId, data);
       return data;
     }
@@ -132,8 +114,7 @@ async function saveStoreCustomer(storeId, uid, data) {
   storeCustomersCache.set(relationId, merged);
 
   try {
-    const relRef = doc(db, 'store_customers', relationId);
-    await setDoc(relRef, merged, { merge: true });
+    await FirebaseDb.setDocData(['store_customers', relationId], merged, { merge: true });
     return true;
   } catch (err) {
     FirebaseDb.handleFirestoreError(err, 'write', `store_customers/${relationId}`);
@@ -150,15 +131,12 @@ async function detectOwnedStores(email, uid) {
 
   // 1. Consultar store_secrets por ownerEmail o adminUsername
   try {
-    const secretsCol = collection(db, 'store_secrets');
     if (cleanEmail) {
-      const qEmail = query(secretsCol, where('ownerEmail', '==', cleanEmail));
-      const snapEmail = await getDocs(qEmail);
-      snapEmail.forEach(docSnap => ownedStoresSet.add(docSnap.id));
+      const byEmail = await FirebaseDb.queryCollection(['store_secrets'], [['ownerEmail', '==', cleanEmail]]);
+      byEmail.forEach(d => ownedStoresSet.add(d._docId || d.storeId));
 
-      const qUser = query(secretsCol, where('adminUsername', '==', cleanEmail));
-      const snapUser = await getDocs(qUser);
-      snapUser.forEach(docSnap => ownedStoresSet.add(docSnap.id));
+      const byUser = await FirebaseDb.queryCollection(['store_secrets'], [['adminUsername', '==', cleanEmail]]);
+      byUser.forEach(d => ownedStoresSet.add(d._docId || d.storeId));
     }
   } catch (err) {
     console.warn('[detectOwnedStores] Aviso en store_secrets:', err.message);
@@ -166,16 +144,13 @@ async function detectOwnedStores(email, uid) {
 
   // 2. Consultar stores por ownerEmail o ownerUid
   try {
-    const storesCol = collection(db, 'stores');
     if (cleanEmail) {
-      const qStoresEmail = query(storesCol, where('ownerEmail', '==', cleanEmail));
-      const snapStoresEmail = await getDocs(qStoresEmail);
-      snapStoresEmail.forEach(docSnap => ownedStoresSet.add(docSnap.id));
+      const byEmail = await FirebaseDb.queryCollection(['stores'], [['ownerEmail', '==', cleanEmail]]);
+      byEmail.forEach(d => ownedStoresSet.add(d._docId || d.id));
     }
     if (uid) {
-      const qStoresUid = query(storesCol, where('ownerUid', '==', uid));
-      const snapStoresUid = await getDocs(qStoresUid);
-      snapStoresUid.forEach(docSnap => ownedStoresSet.add(docSnap.id));
+      const byUid = await FirebaseDb.queryCollection(['stores'], [['ownerUid', '==', uid]]);
+      byUid.forEach(d => ownedStoresSet.add(d._docId || d.id));
     }
   } catch (err) {
     console.warn('[detectOwnedStores] Aviso en stores:', err.message);
@@ -196,7 +171,7 @@ async function detectOwnedStores(email, uid) {
     ownedStoresSet.add('principal');
   }
 
-  return Array.from(ownedStoresSet);
+  return Array.from(ownedStoresSet).filter(Boolean);
 }
 
 /**
@@ -357,8 +332,7 @@ async function recordTryOnGeneration({ storeId, userId, isOwnerTest, productId, 
   }
 
   try {
-    const genRef = doc(db, 'try_on_generations', genId);
-    await setDoc(genRef, record);
+    await FirebaseDb.setDocData(['try_on_generations', genId], record, { merge: false });
   } catch (err) {
     // Si Firestore restringe escritura directa de cliente, queda registrado en servidor
     FirebaseDb.handleFirestoreError(err, 'create', `try_on_generations/${genId}`);
@@ -383,20 +357,15 @@ async function getUserTryOns(userId, storeId) {
   }
 
   try {
-    const col = collection(db, 'try_on_generations');
-    let q;
-    if (sId) {
-      q = query(col, where('userId', '==', uidStr), where('storeId', '==', sId));
-    } else {
-      q = query(col, where('userId', '==', uidStr));
-    }
-    const snap = await getDocs(q);
-    snap.forEach(docSnap => {
-      const data = docSnap.data();
+    const filters = sId
+      ? [['userId', '==', uidStr], ['storeId', '==', sId]]
+      : [['userId', '==', uidStr]];
+    const docs = await FirebaseDb.queryCollection(['try_on_generations'], filters);
+    for (const { _docId, ...data } of docs) {
       if (!results.some(r => r.id === data.id)) {
         results.push(data);
       }
-    });
+    }
   } catch (err) {
     FirebaseDb.handleFirestoreError(err, 'list', 'try_on_generations');
   }
@@ -445,32 +414,26 @@ async function getUserOrders(userId, buyerEmail) {
     }
   } catch (_) {}
 
-  // 3. Consultar Firestore con timeout seguro
+  // 3. Consultar Firestore mediante adaptador unificado (Admin SDK primario)
   try {
-    const col = collection(db, 'orders');
-
     if (userId) {
-      const qUser = query(col, where('userId', '==', String(userId)));
-      const snapUser = await getDocs(qUser);
-      snapUser.forEach(docSnap => {
-        const data = docSnap.data();
+      const byUser = await FirebaseDb.queryCollection(['orders'], [['userId', '==', String(userId)]]);
+      for (const { _docId, ...data } of byUser) {
         if (!orderIdsSeen.has(data.id)) {
           orderIdsSeen.add(data.id);
           orders.push(data);
         }
-      });
+      }
     }
 
     if (buyerEmail) {
-      const qEmail = query(col, where('buyerEmail', '==', cleanEmail));
-      const snapEmail = await getDocs(qEmail);
-      snapEmail.forEach(docSnap => {
-        const data = docSnap.data();
+      const byEmail = await FirebaseDb.queryCollection(['orders'], [['buyerEmail', '==', cleanEmail]]);
+      for (const { _docId, ...data } of byEmail) {
         if (!orderIdsSeen.has(data.id)) {
           orderIdsSeen.add(data.id);
           orders.push(data);
         }
-      });
+      }
     }
   } catch (err) {
     FirebaseDb.handleFirestoreError(err, 'list', 'orders');

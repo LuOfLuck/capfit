@@ -162,6 +162,16 @@ const Store = (() => {
     switchStore,
     getCurrentStore() { return _currentStore; },
     getAiQuota() { return _aiQuota; },
+    getShippingConfig() {
+      const cfg = _currentStore && _currentStore.shippingConfig;
+      const threshold = cfg && Number.isFinite(Number(cfg.freeShippingThreshold)) && Number(cfg.freeShippingThreshold) >= 0
+        ? Number(cfg.freeShippingThreshold)
+        : 40000;
+      const standardCost = cfg && Number.isFinite(Number(cfg.standardCost)) && Number(cfg.standardCost) >= 0
+        ? Number(cfg.standardCost)
+        : 3500;
+      return { freeShippingThreshold: threshold, standardCost };
+    },
     getCurrentStoreId() {
       if (_currentStore && _currentStore.id && !_currentStore.id.startsWith('ais-') && _currentStore.id !== 'admin_portal' && _currentStore.id !== 'admin') {
         return _currentStore.id;

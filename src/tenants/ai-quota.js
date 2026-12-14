@@ -3,8 +3,6 @@
  */
 
 const FirebaseDb = require('../firebase-db');
-const { db } = FirebaseDb;
-const { doc, updateDoc } = require('firebase/firestore');
 const { getCurrentAiPeriod, getPlanDetails, sanitizePublicStore } = require('./plans');
 const { storesCache } = require('./store-cache');
 const { getStoreById, getStoreSubscriptionAccess } = require('./tenant-resolver');
@@ -72,9 +70,8 @@ function checkAndDeductAiCredit(storeOrId) {
   try {
     if (FirebaseDb && typeof FirebaseDb.incrementStoreAiUsage === 'function') {
       FirebaseDb.incrementStoreAiUsage(store.id, currentPeriod, periodChanged).catch(() => {});
-    } else {
-      const storeRef = doc(db, 'stores', store.id);
-      updateDoc(storeRef, {
+    } else if (FirebaseDb && typeof FirebaseDb.updateDocData === 'function') {
+      FirebaseDb.updateDocData(['stores', store.id], {
         aiGenerationsUsed: used,
         aiPeriod: currentPeriod
       }).catch(() => {});
@@ -136,8 +133,9 @@ function refundAiCredit(storeId) {
     store.aiGenerationsUsed = Math.max(0, (Number(store.aiGenerationsUsed) || 0) - 1);
     storesCache.set(store.id, sanitizePublicStore(store));
     try {
-      const storeRef = doc(db, 'stores', store.id);
-      updateDoc(storeRef, { aiGenerationsUsed: store.aiGenerationsUsed }).catch(() => {});
+      if (FirebaseDb && typeof FirebaseDb.updateDocData === 'function') {
+        FirebaseDb.updateDocData(['stores', store.id], { aiGenerationsUsed: store.aiGenerationsUsed }).catch(() => {});
+      }
     } catch (_) {}
   }
 

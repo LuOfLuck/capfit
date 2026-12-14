@@ -13,31 +13,19 @@ const crypto = require('crypto');
 const https = require('https');
 const StoreManager = require('./store-manager');
 const FirebaseDb = require('./firebase-db');
+const StoreCrypto = require('./tenants/store-crypto');
 
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'capfit-6689b';
 const GOOGLE_CERTS_URL = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
 const SESSION_TTL_SECONDS = 12 * 60 * 60; // 12 hours
 
-// Secret key for HMAC-SHA256 session tokens and AES-256-GCM encryption across serverless instances.
-let _warnedMissingSessionSecret = false;
+// Fuente única de verdad para secretos HMAC y cifrado AES-256-GCM (centralizada en store-crypto.js)
 function getHmacSecret() {
-  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
-    return process.env.SESSION_SECRET.trim();
-  }
-  if (process.env.ADMIN_TOKEN_SECRET && process.env.ADMIN_TOKEN_SECRET.trim().length >= 16) {
-    return process.env.ADMIN_TOKEN_SECRET.trim();
-  }
-  if (!_warnedMissingSessionSecret && process.env.NODE_ENV === 'production') {
-    _warnedMissingSessionSecret = true;
-    console.warn('⚠️ [AuthGuard] SESSION_SECRET no definida en variables de entorno; usando derivación determinística de respaldo.');
-  }
-  const seed = `${process.env.ADMIN_PASSWORD || ''}::${process.env.MP_TOKEN_ENCRYPTION_KEY || ''}::${FIREBASE_PROJECT_ID}::capfit-serverless-v1`;
-  return crypto.createHash('sha256').update(seed).digest('hex');
+  return StoreCrypto.getSessionHmacSecret();
 }
 
 function getEncryptionKey32() {
-  const rawKey = (process.env.MP_TOKEN_ENCRYPTION_KEY || '').trim() || getHmacSecret();
-  return crypto.createHash('sha256').update(`capfit-aes256gcm::${rawKey}`).digest();
+  return StoreCrypto.getMasterEncryptionKey32();
 }
 
 /**
@@ -45,45 +33,14 @@ function getEncryptionKey32() {
  * Format: enc_v1:<ivHex>:<authTagHex>:<cipherTextHex>
  */
 function encryptSensitiveData(data) {
-  if (data === null || data === undefined) return null;
-  const plainText = typeof data === 'string' ? data : JSON.stringify(data);
-  const key = getEncryptionKey32();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  return `enc_v1:${iv.toString('hex')}:${authTag.toString('hex')}:${encrypted.toString('hex')}`;
+  return StoreCrypto.encryptStoreCredentials(data);
 }
 
 /**
- * Decrypts an AES-256-GCM payload produced by encryptSensitiveData
+ * Decrypts an AES-256-GCM payload produced by encryptSensitiveData (con fallback dual-key)
  */
 function decryptSensitiveData(payload, parseJson = true) {
-  if (!payload || typeof payload !== 'string' || !payload.startsWith('enc_v1:')) {
-    return null;
-  }
-  const parts = payload.split(':');
-  if (parts.length !== 4) return null;
-  try {
-    const key = getEncryptionKey32();
-    const iv = Buffer.from(parts[1], 'hex');
-    const authTag = Buffer.from(parts[2], 'hex');
-    const encryptedText = Buffer.from(parts[3], 'hex');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(authTag);
-    const decrypted = Buffer.concat([decipher.update(encryptedText), decipher.final()]).toString('utf8');
-    if (parseJson) {
-      try {
-        return JSON.parse(decrypted);
-      } catch (_) {
-        return decrypted;
-      }
-    }
-    return decrypted;
-  } catch (err) {
-    console.warn('[AuthGuard] Error descifrando credencial AES-256-GCM:', err.message);
-    return null;
-  }
+  return StoreCrypto.decryptStoreCredentials(payload, parseJson);
 }
 
 /**
@@ -426,39 +383,8 @@ async function resolveUserPermissions({ uid, email, claims = {}, targetStoreId =
     };
   }
 
-  // Auto-rehidratación segura: si el usuario autenticado solicita gestionar una tienda específica (ej. "marca1")
-  // que se creó antes de corregir las reglas de Firestore y por eso no quedó persistida en la nube,
-  // y esa tienda no pertenece a nadie más, la recreamos y vinculamos en Firestore automáticamente.
-  if (ownedStoreIds.size === 0 && targetStoreId && uid && cleanEmail) {
-    const cleanCand = String(targetStoreId).trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
-    if (cleanCand && cleanCand.length >= 3 && cleanCand !== 'principal' && cleanCand !== 'admin_portal' && cleanCand !== 'admin' && cleanCand !== 'account') {
-      const existing = StoreManager.getStoreById(cleanCand) || (typeof StoreManager.getStorePublic === 'function' ? await StoreManager.getStorePublic(cleanCand).catch(() => null) : null);
-      if (!existing) {
-        try {
-          const prettyName = cleanCand.charAt(0).toUpperCase() + cleanCand.slice(1);
-          const healed = StoreManager.createStore({
-            subdomain: cleanCand,
-            name: prettyName,
-            username: cleanCand,
-            ownerEmail: cleanEmail,
-            ownerUid: uid,
-            plan: 'free',
-            tagline: `Tienda oficial de ${prettyName}`
-          });
-          if (healed && healed.syncPromise) await healed.syncPromise;
-          const linked = StoreManager.linkStoreOwner({
-            storeId: cleanCand,
-            uid,
-            email: cleanEmail,
-            displayName: prettyName,
-            role: 'store_owner'
-          });
-          if (linked && linked.syncPromise) await linked.syncPromise;
-          ownedStoreIds.add(cleanCand);
-        } catch (_) {}
-      }
-    }
-  }
+  // Nota de seguridad (SEC-06): Nunca crear ni vincular tiendas automáticamente desde el middleware
+  // de autenticación. Si un usuario no posee tiendas registradas, conserva rol 'customer'.
 
   if (ownedStoreIds.size > 0 || claimRole === 'store_owner' || docRole === 'store_owner') {
     const arrOwned = Array.from(ownedStoreIds);
@@ -508,28 +434,12 @@ async function authenticateRequest(req) {
       return { authenticated: false, status: 401, error: sessionRes.error };
     }
 
-    // Si el token firmado incluye un storeId que no está en la memoria de esta instancia serverless, cargarlo o rehidratarlo
+    // Si el token firmado incluye un storeId que no está en la memoria de esta instancia serverless, cargarlo desde Firestore (sin recrearlo si fue eliminado)
     const primaryStore = sessionRes.storeId;
     if (primaryStore && primaryStore !== 'principal' && primaryStore !== 'admin_portal' && primaryStore !== 'admin' && sessionRes.role === 'store_owner') {
-      let existing = StoreManager.getStoreById(primaryStore);
+      const existing = StoreManager.getStoreById(primaryStore);
       if (!existing && typeof StoreManager.getStorePublic === 'function') {
-        existing = await StoreManager.getStorePublic(primaryStore).catch(() => null);
-      }
-      if (!existing && sessionRes.email) {
-        try {
-          const cleanSub = String(primaryStore).toLowerCase().trim();
-          const prettyName = cleanSub.charAt(0).toUpperCase() + cleanSub.slice(1);
-          const healed = StoreManager.createStore({
-            subdomain: cleanSub,
-            name: prettyName,
-            username: cleanSub,
-            ownerEmail: sessionRes.email,
-            ownerUid: sessionRes.uid,
-            plan: 'free',
-            tagline: `Tienda oficial de ${prettyName}`
-          });
-          if (healed && healed.syncPromise) await healed.syncPromise;
-        } catch (_) {}
+        await StoreManager.getStorePublic(primaryStore).catch(() => null);
       }
     }
 

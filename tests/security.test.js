@@ -5,14 +5,17 @@
  * 1. Rechazo de peticiones sin autenticación (401) en endpoints administrativos, financieros, de pedidos y de clientes.
  * 2. Eliminación de contraseñas de prueba cableadas (123456, tienda1pass, tienda2pass) y rechazo de tokens planos falsificados.
  * 3. Aislamiento estricto entre tiendas (403): el dueño de tienda1 no puede administrar productos, secciones, pedidos ni suscripciones de tienda2.
- * 4. Protección financiera: bloqueo de /api/subscriptions/simulate-approval en producción y prohibición de auto-asignación de planes/cuotas vía PUT /api/admin/stores/:id.
- * 5. Integridad de pedidos en checkout público (POST /api/orders): fuerza paymentStatus = 'Pendiente' y recalcula precios reales desde el catálogo de la tienda.
+ * 4. Protección financiera: bloqueo permanente de /api/subscriptions/simulate-approval y prohibición de auto-asignación de planes/cuotas vía PUT /api/admin/stores/:id.
+ * 5. Integridad de pedidos en POST /api/orders (solo Admin autenticado, SEC-05): rechaza anónimos/clientes, fuerza paymentStatus = 'Pendiente', ignora precios/envío adulterados y descuenta/restaura stock atómicamente al aprobar/cancelar.
  */
 
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const app = require('../server');
 const AuthGuard = require('../src/auth-guard');
+const StoreManager = require('../src/store-manager');
+const FirebaseDb = require('../src/firebase-db');
+const { getStoreShippingConfig } = require('../src/services/order-builder');
 
 function request(server, { method = 'GET', path = '/', headers = {}, body = null }) {
   return new Promise((resolve, reject) => {
@@ -222,22 +225,29 @@ async function runTests() {
   });
 
   await test('Permite al dueño de tienda1 leer sus propios pedidos y actualizar metadatos no financieros de tienda1', async () => {
-    const ownOrders = await request(server, {
-      method: 'GET',
-      path: '/api/orders?store=tienda1',
-      headers: { Authorization: `Bearer ${tienda1OwnerToken}` }
-    });
-    assert.equal(ownOrders.status, 200);
-    assert.ok(Array.isArray(ownOrders.json));
+    await StoreManager.init();
+    const origTagline = StoreManager.getStoreById('tienda1')?.tagline || '';
 
-    const ownMetadataUpdate = await request(server, {
-      method: 'PUT',
-      path: '/api/admin/stores/tienda1',
-      headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
-      body: { tagline: 'Nueva descripción oficial de Tienda 1' }
-    });
-    assert.equal(ownMetadataUpdate.status, 200);
-    assert.equal(ownMetadataUpdate.json.ok, true);
+    try {
+      const ownOrders = await request(server, {
+        method: 'GET',
+        path: '/api/orders?store=tienda1',
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` }
+      });
+      assert.equal(ownOrders.status, 200);
+      assert.ok(Array.isArray(ownOrders.json));
+
+      const ownMetadataUpdate = await request(server, {
+        method: 'PUT',
+        path: '/api/admin/stores/tienda1',
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+        body: { tagline: 'Nueva descripción oficial de Tienda 1 (test)' }
+      });
+      assert.equal(ownMetadataUpdate.status, 200);
+      assert.equal(ownMetadataUpdate.json.ok, true);
+    } finally {
+      await StoreManager.updateStoreAndSync('tienda1', { tagline: origTagline });
+    }
   });
 
   // ── 4. PROTECCIÓN DE ENDPOINTS FINANCIEROS Y PLANES ──
@@ -251,23 +261,28 @@ async function runTests() {
     assert.equal(selfUpgrade.status, 403);
   });
 
-  await test('Bloquea /api/subscriptions/simulate-approval en modo producción incluso con token válido (403)', async () => {
+  await test('Bloquea /api/subscriptions/simulate-approval de forma permanente en desarrollo y producción (403 SIMULATED_APPROVAL_DISABLED)', async () => {
     const prevEnv = process.env.NODE_ENV;
     const prevAllow = process.env.ALLOW_SUBSCRIPTION_SIMULATION;
-    process.env.NODE_ENV = 'production';
-    delete process.env.ALLOW_SUBSCRIPTION_SIMULATION;
 
     try {
-      const simProd = await request(server, {
-        method: 'POST',
-        path: '/api/subscriptions/simulate-approval',
-        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
-        body: { storeId: 'tienda1', planId: 'enterprise' }
-      });
-      assert.equal(simProd.status, 403);
+      for (const mode of ['development', 'production']) {
+        process.env.NODE_ENV = mode;
+        process.env.ALLOW_SUBSCRIPTION_SIMULATION = 'true';
+        const simRes = await request(server, {
+          method: 'POST',
+          path: '/api/subscriptions/simulate-approval',
+          headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+          body: { storeId: 'tienda1', planId: 'enterprise' }
+        });
+        assert.equal(simRes.status, 403);
+        assert.equal(simRes.json.code, 'SIMULATED_APPROVAL_DISABLED');
+      }
     } finally {
-      process.env.NODE_ENV = prevEnv;
+      if (prevEnv !== undefined) process.env.NODE_ENV = prevEnv;
+      else delete process.env.NODE_ENV;
       if (prevAllow !== undefined) process.env.ALLOW_SUBSCRIPTION_SIMULATION = prevAllow;
+      else delete process.env.ALLOW_SUBSCRIPTION_SIMULATION;
     }
   });
 
@@ -295,72 +310,134 @@ async function runTests() {
     assert.equal(ownerTestConn.status, 403);
   });
 
-  // ── 5. INTEGRIDAD DE PEDIDOS EN CHECKOUT PÚBLICO ──
-  await test('POST /api/orders fuerza paymentStatus="Pendiente", ignora precios adulterados y aísla la orden por tienda', async () => {
-    // Obtener catálogo de tienda1 para conocer un producto real y su precio oficial
+  // ── 5. INTEGRIDAD DE PEDIDOS EN POST /api/orders (SOLO ADMIN, SEC-05) ──
+  await test('POST /api/orders rechaza anónimos (401) y clientes/otros tenants (403); para Admin fuerza Pendiente, recalcula precios y envío oficial y gestiona stock atómicamente', async () => {
     const prodRes = await request(server, {
       method: 'GET',
       path: '/api/products?store=tienda1'
     });
     assert.equal(prodRes.status, 200);
-    const catalogItem = prodRes.json[0];
-    assert.ok(catalogItem && catalogItem.precio > 100, 'Debe existir al menos un producto con precio real en tienda1');
+    const catalogItem = prodRes.json.find((p) => Number(p.stock) >= 2 && Number(p.precio) > 100);
+    assert.ok(catalogItem, 'Debe existir al menos un producto con stock >= 2 y precio real en tienda1');
+    const stockBefore = Number(catalogItem.stock);
 
-    // Un comprador anónimo intenta crear una orden marcada como "Aprobado" y con precio de $1
-    const orderRes = await request(server, {
+    // 1. Petición anónima bloqueada con 401 (SEC-05)
+    const anonOrder = await request(server, {
       method: 'POST',
       path: '/api/orders?store=tienda1',
       body: {
-        id: '#TEST-SEC-ORDER-1',
-        userId: 'spoofed_uid_without_token',
-        customer: { name: 'Comprador Test', email: 'test@comprador.com' },
-        items: [
-          {
-            id: catalogItem.id,
-            nombre: catalogItem.nombre,
-            quantity: 2,
-            precio: 1 // Intento de adulteración de precio ($1 en lugar del precio oficial)
-          }
-        ],
-        shipping: 3500,
-        subtotal: 2,
-        total: 3502,
-        status: 'paid',
-        paymentStatus: 'Aprobado' // Intento de marcar orden como pagada sin pasarela
+        items: [{ id: catalogItem.id, quantity: 1, precio: 1 }],
+        paymentStatus: 'Aprobado'
       }
     });
+    assert.equal(anonOrder.status, 401);
 
-    assert.equal(orderRes.status, 201);
-    assert.equal(orderRes.json.ok, true);
-
-    const createdOrder = orderRes.json.order;
-    assert.equal(createdOrder.paymentStatus, 'Pendiente', 'La orden debe crearse siempre con paymentStatus Pendiente');
-    assert.equal(createdOrder.status, 'pending', 'El status interno debe forzarse a pending');
-    assert.equal(createdOrder.userId, null, 'No debe permitir asociar un userId sin token de comprador verificado');
-    assert.equal(
-      createdOrder.subtotal,
-      catalogItem.precio * 2,
-      `El subtotal debe recalcularse con el precio real del catálogo (${catalogItem.precio * 2}), no con el valor adulterado`
-    );
-    assert.equal(createdOrder.total, catalogItem.precio * 2 + 3500);
-
-    // Verificar que el dueño de tienda1 puede aprobar su orden, pero no desde otra tienda
-    const crossUpdateOrder = await request(server, {
-      method: 'PUT',
-      path: `/api/orders/${encodeURIComponent(createdOrder.id)}?store=tienda2`,
-      headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
-      body: { paymentStatus: 'Aprobado' }
+    // 2. Comprador (rol customer) bloqueado con 403 (SEC-05)
+    const customerToken = AuthGuard.signSessionToken({
+      role: 'customer',
+      storeId: 'tienda1',
+      uid: 'cust_sec_test',
+      email: 'cliente@test.com'
     });
-    assert.equal(crossUpdateOrder.status, 403);
-
-    const validOwnerUpdate = await request(server, {
-      method: 'PUT',
-      path: `/api/orders/${encodeURIComponent(createdOrder.id)}?store=tienda1`,
-      headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
-      body: { paymentStatus: 'Aprobado', shippingStatus: 'Despachado' }
+    const customerOrder = await request(server, {
+      method: 'POST',
+      path: '/api/orders?store=tienda1',
+      headers: { Authorization: `Bearer ${customerToken}` },
+      body: { items: [{ id: catalogItem.id, quantity: 1 }] }
     });
-    assert.equal(validOwnerUpdate.status, 200);
-    assert.equal(validOwnerUpdate.json.order.paymentStatus, 'Aprobado');
+    assert.equal(customerOrder.status, 403);
+
+    // 3. Admin autenticado de tienda1: fuerza Pendiente, ignora precios/envío adulterados y no descuenta stock hasta aprobar
+    let createdOrderId = null;
+    try {
+      const orderRes = await request(server, {
+        method: 'POST',
+        path: '/api/orders?store=tienda1',
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+        body: {
+          id: '#TEST-SEC-ORDER-1',
+          userId: 'spoofed_uid_without_token',
+          customer: { name: 'Comprador Test', email: 'test@comprador.com' },
+          items: [
+            {
+              id: catalogItem.id,
+              nombre: catalogItem.nombre,
+              quantity: 2,
+              precio: 1 // Intento de adulteración de precio
+            }
+          ],
+          shipping: 0, // Intento de override de envío (debe ignorarse: allowShippingOverride=false)
+          subtotal: 2,
+          total: 2,
+          status: 'paid',
+          paymentStatus: 'Aprobado' // Intento de marcar orden como pagada al crearla
+        }
+      });
+
+      assert.equal(orderRes.status, 201);
+      assert.equal(orderRes.json.ok, true);
+
+      const createdOrder = orderRes.json.order;
+      createdOrderId = createdOrder.id;
+      const expectedSubtotal = Number(catalogItem.precio) * 2;
+      const shippingCfg = getStoreShippingConfig('tienda1');
+      const expectedShipping = expectedSubtotal >= shippingCfg.freeShippingThreshold ? 0 : shippingCfg.standardCost;
+
+      assert.equal(createdOrder.paymentStatus, 'Pendiente', 'La orden debe crearse siempre con paymentStatus Pendiente');
+      assert.equal(createdOrder.status, 'pending', 'El status interno debe forzarse a pending');
+      assert.equal(createdOrder.userId, 'owner_tienda1', 'userId debe tomarse del token verificado');
+      assert.equal(createdOrder.subtotal, expectedSubtotal);
+      assert.equal(createdOrder.shipping, expectedShipping);
+      assert.equal(createdOrder.total, expectedSubtotal + expectedShipping);
+      assert.equal(createdOrder.stockDeducted, false, 'No debe descontar stock mientras la orden esté Pendiente');
+
+      const stockPending = Number((await StoreManager.fetchStoreProductsFromDb('tienda1', true)).find((p) => String(p.id) === String(catalogItem.id)).stock);
+      assert.equal(stockPending, stockBefore);
+
+      // Cross-tenant PUT debe rechazarse con 403
+      const crossUpdateOrder = await request(server, {
+        method: 'PUT',
+        path: `/api/orders/${encodeURIComponent(createdOrder.id)}?store=tienda2`,
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+        body: { paymentStatus: 'Aprobado' }
+      });
+      assert.equal(crossUpdateOrder.status, 403);
+
+      // Aprobar desde dueño de tienda1 descuenta stock atómicamente
+      const validOwnerUpdate = await request(server, {
+        method: 'PUT',
+        path: `/api/orders/${encodeURIComponent(createdOrder.id)}?store=tienda1`,
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+        body: { paymentStatus: 'Aprobado', shippingStatus: 'Despachado' }
+      });
+      assert.equal(validOwnerUpdate.status, 200);
+      assert.equal(validOwnerUpdate.json.order.paymentStatus, 'Aprobado');
+      assert.equal(validOwnerUpdate.json.order.stockDeducted, true);
+
+      const stockApproved = Number((await StoreManager.fetchStoreProductsFromDb('tienda1', true)).find((p) => String(p.id) === String(catalogItem.id)).stock);
+      assert.equal(stockApproved, stockBefore - 2);
+
+      // Cancelar desde dueño de tienda1 restaura stock atómicamente (PAY-09)
+      const cancelOwnerUpdate = await request(server, {
+        method: 'PUT',
+        path: `/api/orders/${encodeURIComponent(createdOrder.id)}?store=tienda1`,
+        headers: { Authorization: `Bearer ${tienda1OwnerToken}` },
+        body: { paymentStatus: 'Cancelado' }
+      });
+      assert.equal(cancelOwnerUpdate.status, 200);
+      assert.equal(cancelOwnerUpdate.json.order.stockRestored, true);
+
+      const stockRestored = Number((await StoreManager.fetchStoreProductsFromDb('tienda1', true)).find((p) => String(p.id) === String(catalogItem.id)).stock);
+      assert.equal(stockRestored, stockBefore);
+    } finally {
+      if (createdOrderId) {
+        const ord = await StoreManager.getSingleStoreOrder('tienda1', createdOrderId).catch(() => null);
+        if (ord && ord.stockDeducted && !ord.stockRestored) {
+          await StoreManager.adjustStoreStockAtomic('tienda1', [{ productId: String(catalogItem.id), delta: +2 }], { allowClampToZero: true }).catch(() => {});
+        }
+        await FirebaseDb.deleteOrder(createdOrderId, 'tienda1').catch(() => {});
+      }
+    }
   });
 
   await new Promise((resolve) => server.close(resolve));

@@ -4,13 +4,38 @@
   const A = window._CapfitAdmin;
   const { state } = A;
 
+  const MONTHS_ES = [
+    'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+    'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
+  ];
+
+  function formatBillingPeriodLabel(periodStr) {
+    let year;
+    let monthIdx;
+    if (typeof periodStr === 'string' && /^\d{4}-\d{2}$/.test(periodStr.trim())) {
+      const [y, m] = periodStr.trim().split('-').map(Number);
+      if (m >= 1 && m <= 12) {
+        year = y;
+        monthIdx = m - 1;
+      }
+    }
+    if (year === undefined || monthIdx === undefined) {
+      const now = new Date();
+      year = now.getUTCFullYear();
+      monthIdx = now.getUTCMonth();
+    }
+    const nextMonthIdx = (monthIdx + 1) % 12;
+    return `📅 Período: ${MONTHS_ES[monthIdx]} ${year} · Se reinicia el 1° de ${MONTHS_ES[nextMonthIdx]}`;
+  }
+
   function renderMetrics() {
     const metricsWrap = document.getElementById('admin-metrics-row');
     if (!metricsWrap) return;
 
     const m = A.getMetrics();
-    const quota = state.aiQuota || { used: 0, limit: 100, remaining: 100, percentUsed: 0, period: '2026-09' };
-    const quotaPercent = Math.min(100, Math.round((quota.used / (quota.limit || 100)) * 100));
+    const fallbackPeriod = new Date().toISOString().slice(0, 7);
+    const quota = state.aiQuota || { used: 0, limit: 20, remaining: 20, percentUsed: 0, period: fallbackPeriod };
+    const quotaPercent = Math.min(100, Math.round((quota.used / (quota.limit || 20)) * 100));
     const isQuotaExhausted = quota.used >= quota.limit;
     const isQuotaWarning = quotaPercent >= 80 && !isQuotaExhausted;
 
@@ -43,7 +68,7 @@
         </div>
 
         <div class="quota-card-footer">
-          <span>📅 Período: Septiembre 2026 · Se reinicia el 1° de Octubre</span>
+          <span>${A.escapeHtml(formatBillingPeriodLabel(quota.period))}</span>
           ${state.adminRole === 'superadmin' ? `
             <button class="admin-btn-sec-sm" onclick="AdminPanel.openEditStoreQuotaModal('${state.currentStoreId}')" style="padding:2px 8px;font-size:0.72rem">
               ⚙️ Ajustar Límite / Reiniciar Mes
@@ -338,7 +363,6 @@
     loadStoreMpConfig: A.loadStoreMpConfig,
     connectStoreMercadoPagoOAuth: A.connectStoreMercadoPagoOAuth,
     submitManualStoreMpToken: A.submitManualStoreMpToken,
-    connectQuickSandboxMpToken: A.connectQuickSandboxMpToken,
     refreshStoreMercadoPagoToken: A.refreshStoreMercadoPagoToken,
     disconnectStoreMercadoPago: A.disconnectStoreMercadoPago,
     toggleManualMpBox: A.toggleManualMpBox,

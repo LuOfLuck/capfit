@@ -2,8 +2,19 @@
 
 const Cart = (() => {
   const STORAGE_KEY = 'capfit_cart_v1';
-  const FREE_SHIPPING_THRESHOLD = 39999;
+  const DEFAULT_FREE_SHIPPING_THRESHOLD = 40000;
+  const DEFAULT_STANDARD_SHIPPING_COST = 3500;
   const _listeners = {};
+
+  function getShippingConfig() {
+    if (window.Store && typeof window.Store.getShippingConfig === 'function') {
+      return window.Store.getShippingConfig();
+    }
+    return {
+      freeShippingThreshold: DEFAULT_FREE_SHIPPING_THRESHOLD,
+      standardCost: DEFAULT_STANDARD_SHIPPING_COST
+    };
+  }
 
   function on(event, fn) {
     if (!_listeners[event]) _listeners[event] = [];
@@ -44,61 +55,68 @@ const Cart = (() => {
     const badges = document.querySelectorAll('.cart-badge');
     badges.forEach(b => {
       b.textContent = totalCount;
-      b.style.display = totalCount > 0 ? 'inline-flex' : 'none';
+      b.style.display = totalCount > 0 ? 'flex' : 'none';
     });
   }
 
   return {
+    get FREE_SHIPPING_THRESHOLD() {
+      return getShippingConfig().freeShippingThreshold;
+    },
+    getShippingConfig,
     on,
-    FREE_SHIPPING_THRESHOLD,
-
     getItems() {
       return loadFromStorage();
     },
 
-    addToCart(product, quantity = 1, selectedColor = null) {
-      if (!product || !product.id) return;
+    addToCart(product, selectedColor = null, quantity = 1) {
       const cart = loadFromStorage();
-      const colorHex = selectedColor || (product.colores && product.colores[0]?.hex) || '#111111';
-      const key = getItemKey(product.id, colorHex);
+      const colorObj = selectedColor || (product.colores && product.colores[0]) || { name: 'Único', hex: '#000000' };
+      const key = getItemKey(product.id, colorObj.hex);
 
-      const existingIndex = cart.findIndex(i => getItemKey(i.product.id, i.selectedColor?.hex) === key);
-
-      if (existingIndex > -1) {
-        cart[existingIndex].quantity = (cart[existingIndex].quantity || 1) + quantity;
+      const existing = cart.find(item => item.key === key);
+      if (existing) {
+        existing.quantity += quantity;
       } else {
-        const colorObj = typeof selectedColor === 'object' && selectedColor
-          ? selectedColor
-          : (product.colores?.find(c => c.hex === colorHex) || { name: 'Default', hex: colorHex });
-
         cart.push({
           key,
-          product,
-          quantity,
+          product: {
+            id: product.id,
+            nombre: product.nombre,
+            marca: product.marca,
+            precio: product.precio,
+            imgPreview: product.imgPreview,
+            categoria: product.categoria
+          },
           selectedColor: colorObj,
-          addedAt: Date.now()
+          quantity
         });
       }
 
       saveToStorage(cart);
       if (window.showToast) {
-        window.showToast(`¡${product.nombre} agregado al carrito!`);
+        window.showToast(`✓ "${product.nombre}" agregada al carrito`);
+      }
+      if (window.capfitTrack) {
+        window.capfitTrack('add_to_cart', {
+          product_id: String(product.id),
+          product_name: product.nombre,
+          price: Number(product.precio || 0),
+          quantity: Number(quantity || 1)
+        });
       }
     },
 
-    removeFromCart(productId, colorHex = null) {
-      let cart = loadFromStorage();
-      cart = cart.filter(item => {
-        if (item.product.id !== productId) return true;
-        if (colorHex && item.selectedColor?.hex !== colorHex) return true;
-        return false;
-      });
+    removeFromCart(productId, colorHex) {
+      const key = getItemKey(productId, colorHex);
+      const cart = loadFromStorage().filter(item => item.key !== key);
       saveToStorage(cart);
     },
 
     updateQuantity(productId, colorHex, quantity) {
+      const key = getItemKey(productId, colorHex);
       const cart = loadFromStorage();
-      const target = cart.find(i => i.product.id === productId && (!colorHex || i.selectedColor?.hex === colorHex));
+      const target = cart.find(item => item.key === key);
       if (target) {
         if (quantity <= 0) {
           this.removeFromCart(productId, colorHex);
@@ -125,13 +143,26 @@ const Cart = (() => {
 
     getFreeShippingProgress() {
       const subtotal = this.getSubtotal();
-      if (subtotal >= FREE_SHIPPING_THRESHOLD) return 100;
-      return Math.min(100, Math.round((subtotal / FREE_SHIPPING_THRESHOLD) * 100));
+      const { freeShippingThreshold } = getShippingConfig();
+      if (freeShippingThreshold <= 0 || subtotal >= freeShippingThreshold) return 100;
+      return Math.min(100, Math.round((subtotal / freeShippingThreshold) * 100));
     },
 
     getFreeShippingRemaining() {
       const subtotal = this.getSubtotal();
-      return Math.max(0, FREE_SHIPPING_THRESHOLD - subtotal);
+      const { freeShippingThreshold } = getShippingConfig();
+      return Math.max(0, freeShippingThreshold - subtotal);
+    },
+
+    getShippingCost() {
+      const subtotal = this.getSubtotal();
+      if (subtotal <= 0) return 0;
+      const { freeShippingThreshold, standardCost } = getShippingConfig();
+      return subtotal >= freeShippingThreshold ? 0 : standardCost;
+    },
+
+    getTotal() {
+      return this.getSubtotal() + this.getShippingCost();
     },
 
     init() {

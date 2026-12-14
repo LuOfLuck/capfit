@@ -101,33 +101,6 @@
     }
   }
 
-  async function connectQuickSandboxMpToken() {
-    const cleanSub = (state.currentSubdomain || state.currentStoreId || 'tienda').replace(/[^a-z0-9]/gi, '').toLowerCase();
-    const sandboxToken = `TEST-SANDBOX-${cleanSub.toUpperCase()}-${Date.now()}-041111`;
-    const sandboxLabel = `Cuenta Sandbox Vendedor (${state.currentStoreName})`;
-
-    try {
-      const res = await fetch(`/api/mp/credentials/manual${A.getStoreQuery()}`, {
-        method: 'POST',
-        headers: A.getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({
-          storeId: state.currentStoreId,
-          accessToken: sandboxToken,
-          publicKey: `TEST-PUB-${cleanSub.toUpperCase()}`,
-          accountLabel: sandboxLabel
-        })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || 'Error al vincular token sandbox');
-      if (window.showToast) window.showToast(`¡Cuenta de prueba Mercado Pago vinculada a ${state.currentStoreName}!`);
-      if (window.Store && Store.syncCurrentStore) Store.syncCurrentStore();
-      await A.loadStoreMpConfig();
-      if (A.renderDashboard) A.renderDashboard();
-    } catch (e) {
-      if (window.showToast) window.showToast('Error: ' + e.message);
-    }
-  }
-
   async function refreshStoreMercadoPagoToken() {
     try {
       const res = await fetch(`/api/mp/credentials/refresh${A.getStoreQuery()}`, {
@@ -258,10 +231,6 @@
                 Conectar Mercado Pago
               </button>
 
-              <button type="button" class="admin-btn-sec" onclick="AdminPanel.connectQuickSandboxMpToken()">
-                Activar Modo Prueba (Sandbox) en 1 clic
-              </button>
-
               <button type="button" class="admin-btn-outline" onclick="AdminPanel.toggleManualMpBox()">
                 Ingresar Token Manualmente
               </button>
@@ -281,12 +250,12 @@
           </div>
 
           <div style="background:#f1f5f9;border-left:4px solid #009ee3;padding:12px 14px;border-radius:6px;margin-bottom:16px;font-size:0.84rem;color:#334155;line-height:1.5">
-            <strong>¿Cómo obtener tu Access Token de vendedor?</strong>
+            <strong>¿Cómo obtener tu Access Token oficial de vendedor?</strong>
             <ol style="margin:6px 0 0;padding-left:18px">
               <li>Ingresá a <a href="https://www.mercadopago.com.ar/developers" target="_blank" rel="noopener noreferrer" style="color:#0284c7;font-weight:600;text-decoration:underline">mercadopago.com.ar/developers</a> con tu cuenta.</li>
               <li>Andá a <strong>"Tus integraciones"</strong> → Seleccioná o creá tu aplicación.</li>
-              <li>En el menú lateral hacé clic en <strong>"Credenciales de producción"</strong> (o de prueba).</li>
-              <li>Copiá el <strong>Access Token</strong> (empieza con <code>APP_USR-</code> o <code>TEST-</code>) y pegalo acá.</li>
+              <li>En el menú lateral hacé clic en <strong>"Credenciales de producción"</strong> (o credenciales de prueba oficiales de un usuario test de Mercado Pago).</li>
+              <li>Copiá el <strong>Access Token</strong> (<code>APP_USR-</code> o <code>TEST-</code> oficial) y pegalo acá. Se validará directamente contra la API de Mercado Pago.</li>
             </ol>
           </div>
 
@@ -317,7 +286,6 @@
   Object.assign(A, {
     connectStoreMercadoPagoOAuth,
     submitManualStoreMpToken,
-    connectQuickSandboxMpToken,
     refreshStoreMercadoPagoToken,
     disconnectStoreMercadoPago,
     toggleManualMpBox,

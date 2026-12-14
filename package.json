@@ -5,15 +5,16 @@
     "dev": "node server.js",
     "start": "node server.js",
     "deploy": "vercel --prod",
-    "test": "node tests/domains-and-landing.test.js && node tests/security.test.js && node tests/phase0-infrastructure.test.js && node tests/phase1-mp-multitenant.test.js",
+    "test": "node tests/domains-and-landing.test.js && node tests/security.test.js && node tests/phase0-infrastructure.test.js && node tests/phase1-mp-multitenant.test.js && node tests/payments-subscriptions-hardening.test.js",
     "test:rules": "node scripts/test-rules.js",
     "build": "echo 'Build complete'",
-    "lint": "for f in server.js api/serverless.js src/*.js src/tenants/*.js src/http/*.js src/services/*.js src/routes/*.js js/ui-feedback.js js/ui.js js/pages.js js/admin/*.js js/customer/*.js js/suscripcion/*.js; do node -c \"$f\" || exit 1; done"
+    "lint": "for f in server.js api/serverless.js src/*.js src/tenants/*.js src/http/*.js src/services/*.js src/routes/*.js js/store.js js/cart.js js/mercadopago.js js/ui-feedback.js js/ui.js js/pages.js js/admin/*.js js/customer/*.js js/suscripcion/*.js tests/*.js scripts/*.js; do node -c \"$f\" || exit 1; done"
   },
   "dependencies": {
     "@gradio/client": "^2.2.1",
     "dotenv": "^17.4.2",
     "firebase": "^12.18.0",
+    "firebase-admin": "^14.6.0",
     "mercadopago": "^3.6.1"
   }
 }

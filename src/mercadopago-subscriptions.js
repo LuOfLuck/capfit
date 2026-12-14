@@ -1,122 +1,177 @@
 /**
- * CAPFIT - Mercado Pago Recurring Subscriptions Service
- * Débito Automático Recurrente mediante la API Preapproval de Mercado Pago
- * Conversión fija acordada: 1 USD = $1.800 ARS
+ * CAPFIT — Servicio de Suscripciones Recurrentes SaaS con Mercado Pago (PreApproval)
+ *
+ * Seguridad y Reglas de Negocio (Fase 3):
+ * - SEC-01: Firma HMAC-SHA256 obligatoria + anti-replay `ts` (mp-webhook-signature.js),
+ *   consulta SIEMPRE a la API oficial de Mercado Pago (cero fallback a body no confiable),
+ *   validación estricta de moneda ARS + monto del plan, e idempotencia distribuida (`claimWebhookEvent`).
+ * - SUB-01: Validación estricta de planes (`getPlanDetailsStrict`, sin fallback silencioso a Starter).
+ * - SUB-02: Al bajar a FREE o cancelar, cancela primero el PreApproval activo en Mercado Pago;
+ *   mantiene el plan pago hasta `subscriptionExpiresAt` (`cancelling`) y degrada a FREE al vencer.
+ * - SUB-03: Al iniciar un cambio de plan guarda `pendingPreapprovalId`/`pendingPlanId` sin pisar
+ *   el plan/estado activo ni el `preapprovalId` anterior (que se cancela recién al confirmarse el nuevo).
+ * - SUB-04: `back_url` válida con query params ANTES de `#suscripcion` + verificación server-side `verifyPendingSubscription`.
+ * - SUB-05: Procesa `subscription_authorized_payment` (renovación +30 días o período de gracia automático de 7 días).
+ * - SUB-06: Todas las actualizaciones en Firestore esperan `await StoreManager.updateStoreAndSync`.
+ * - SUB-07: Sin email personal hardcodeado y sin simuladores falsos (`sim_sub_*`).
+ * - SUB-08: Credenciales exclusivamente desde variables de entorno (cero escritura en disco en texto plano).
  */
 
-const { MercadoPagoConfig, PreApproval } = require('mercadopago');
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const StoreManager = require('./store-manager');
+const FirebaseDb = require('./firebase-db');
+const { verifyMercadoPagoWebhookSignature } = require('./services/mp-webhook-signature');
 
-const CONFIG_FILE = path.join(__dirname, '..', 'data', 'mercadopago_config.json');
+const MP_API_BASE = 'https://api.mercadopago.com';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BILLING_CYCLE_DAYS = 30;
+const GRACE_PERIOD_DAYS = 7;
 
-// Cargar credenciales priorizando variables de entorno sobre el archivo local de respaldo
-function loadSavedCredentials() {
-  let fileCreds = {
-    accessToken: '',
-    publicKey: '',
-    webhookSecret: '',
-    testBuyerEmail: ''
-  };
+// Sobrescrituras únicamente en memoria (SUB-08: jamás se persisten secretos en disco en texto plano)
+const _runtimeOverrides = {
+  accessToken: '',
+  publicKey: '',
+  webhookSecret: '',
+  testBuyerEmail: ''
+};
 
-  try {
-    if (fs.existsSync(CONFIG_FILE)) {
-      const raw = fs.readFileSync(CONFIG_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      fileCreds = {
-        accessToken: parsed.accessToken || '',
-        publicKey: parsed.publicKey || '',
-        webhookSecret: parsed.webhookSecret || '',
-        testBuyerEmail: parsed.testBuyerEmail || ''
-      };
-    }
-  } catch (e) {
-    console.warn('Nota al cargar mercadopago_config.json:', e.message);
-  }
-
-  return {
-    accessToken: process.env.MERCADO_PAGO_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN || fileCreds.accessToken || '',
-    publicKey: process.env.MERCADO_PAGO_PUBLIC_KEY || process.env.MP_PUBLIC_KEY || fileCreds.publicKey || '',
-    webhookSecret: process.env.MERCADO_PAGO_WEBHOOK_SECRET || process.env.MP_WEBHOOK_SECRET || fileCreds.webhookSecret || '',
-    testBuyerEmail: process.env.MERCADO_PAGO_TEST_BUYER_EMAIL || fileCreds.testBuyerEmail || ''
-  };
-}
-
-let _customCredentials = loadSavedCredentials();
 let _cachedCollectorInfo = null;
 let _cachedTestBuyer = null;
 
-function saveCredentialsToDisk(creds) {
-  // En producción o entornos serverless no se escriben secretos en disco
-  if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
-    return;
-  }
-  try {
-    const dir = path.dirname(CONFIG_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(creds, null, 2), 'utf8');
-  } catch (e) {
-    console.warn('Error guardando mercadopago_config.json:', e.message);
-  }
+function addDaysIso(days, fromMs = Date.now()) {
+  return new Date(fromMs + days * DAY_MS).toISOString();
 }
 
 function getAccessToken() {
-  return process.env.MERCADO_PAGO_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN || _customCredentials.accessToken || '';
+  return (
+    process.env.MERCADO_PAGO_ACCESS_TOKEN ||
+    process.env.MP_ACCESS_TOKEN ||
+    _runtimeOverrides.accessToken ||
+    ''
+  ).trim();
+}
+
+function getPublicKey() {
+  return (
+    process.env.MERCADO_PAGO_PUBLIC_KEY ||
+    process.env.MP_PUBLIC_KEY ||
+    _runtimeOverrides.publicKey ||
+    ''
+  ).trim();
 }
 
 function getWebhookSecret() {
-  return process.env.MERCADO_PAGO_WEBHOOK_SECRET || process.env.MP_WEBHOOK_SECRET || _customCredentials.webhookSecret || '';
+  return (
+    process.env.MERCADO_PAGO_WEBHOOK_SECRET ||
+    process.env.MP_WEBHOOK_SECRET ||
+    _runtimeOverrides.webhookSecret ||
+    ''
+  ).trim();
 }
 
-function getClient() {
-  const token = getAccessToken();
-  if (!token) return null;
-  return new MercadoPagoConfig({ accessToken: token });
+function getTestBuyerEmailOverride() {
+  return (process.env.MERCADO_PAGO_TEST_BUYER_EMAIL || _runtimeOverrides.testBuyerEmail || '').trim();
 }
 
 function setCredentials(creds = {}) {
-  if (creds.accessToken !== undefined) _customCredentials.accessToken = creds.accessToken.trim();
-  if (creds.publicKey !== undefined) _customCredentials.publicKey = creds.publicKey.trim();
-  if (creds.webhookSecret !== undefined) _customCredentials.webhookSecret = creds.webhookSecret.trim();
-  if (creds.testBuyerEmail !== undefined) _customCredentials.testBuyerEmail = creds.testBuyerEmail.trim();
+  if (creds.accessToken !== undefined) _runtimeOverrides.accessToken = String(creds.accessToken || '').trim();
+  if (creds.publicKey !== undefined) _runtimeOverrides.publicKey = String(creds.publicKey || '').trim();
+  if (creds.webhookSecret !== undefined) _runtimeOverrides.webhookSecret = String(creds.webhookSecret || '').trim();
+  if (creds.testBuyerEmail !== undefined) _runtimeOverrides.testBuyerEmail = String(creds.testBuyerEmail || '').trim();
 
-  // Resetear cache de collector al cambiar credenciales
   _cachedCollectorInfo = null;
   _cachedTestBuyer = null;
-
-  saveCredentialsToDisk(_customCredentials);
 
   const token = getAccessToken();
   return {
     hasAccessToken: Boolean(token),
-    hasPublicKey: Boolean(process.env.MERCADO_PAGO_PUBLIC_KEY || process.env.MP_PUBLIC_KEY || _customCredentials.publicKey),
+    hasPublicKey: Boolean(getPublicKey()),
     hasWebhookSecret: Boolean(getWebhookSecret()),
-    isSandbox: token ? token.startsWith('TEST-') : true
+    isSandbox: token ? token.startsWith('TEST-') : true,
+    persistedToDisk: false,
+    note: 'En Vercel/Serverless las credenciales deben configurarse mediante variables de entorno.'
   };
 }
 
 function getCredentialsStatus() {
-  const envToken = process.env.MERCADO_PAGO_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN || '';
+  const envToken = (process.env.MERCADO_PAGO_ACCESS_TOKEN || process.env.MP_ACCESS_TOKEN || '').trim();
   const token = getAccessToken();
   return {
     configured: Boolean(token),
-    source: envToken ? 'environment' : (token ? 'local_fallback' : 'none'),
+    source: envToken ? 'environment' : (token ? 'runtime_memory' : 'none'),
     hasAccessToken: Boolean(token),
-    hasPublicKey: Boolean(process.env.MERCADO_PAGO_PUBLIC_KEY || process.env.MP_PUBLIC_KEY || _customCredentials.publicKey),
+    hasPublicKey: Boolean(getPublicKey()),
     hasWebhookSecret: Boolean(getWebhookSecret()),
     isSandbox: token ? token.startsWith('TEST-') : true,
     maskedToken: token && token.length >= 8 ? `••••••••${token.substring(token.length - 4)}` : ''
   };
 }
 
-async function testConnection(customToken = null) {
+function isValidEmailFormat(email) {
+  if (!email || typeof email !== 'string') return false;
+  const trimmed = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed)) return false;
+  if (trimmed.endsWith('.shop') || trimmed.includes('ejemplo.com') || trimmed.includes('example.com')) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Parsea `external_reference` oficial de suscripciones: `sub_{storeId}_{planId}_{timestamp}`
+ */
+function parseSubscriptionExternalReference(extRef) {
+  if (!extRef || typeof extRef !== 'string') return null;
+  const trimmed = extRef.trim();
+  if (!trimmed.startsWith('sub_')) return null;
+  const parts = trimmed.split('_');
+  if (parts.length < 4) return null;
+  // Formato: sub_<storeId>_<planId>_<timestamp>; soporta guiones bajos en storeId tomando los últimos 2 segmentos
+  const timestampPart = parts[parts.length - 1];
+  const planId = parts[parts.length - 2];
+  const storeId = parts.slice(1, parts.length - 2).join('_');
+  if (!storeId || !planId || !/^\d+$/.test(timestampPart)) return null;
+  return { storeId, planId: planId.toLowerCase(), timestamp: timestampPart };
+}
+
+async function getCollectorInfo(token, fetchImpl = global.fetch) {
+  if (_cachedCollectorInfo && _cachedCollectorInfo.token === token) {
+    return _cachedCollectorInfo;
+  }
+  try {
+    const res = await fetchImpl(`${MP_API_BASE}/users/me`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (res && res.ok) {
+      const data = await res.json();
+      const email = data.email || '';
+      const isTestUser = email.endsWith('@testuser.com') || email.startsWith('test_user_') || token.startsWith('TEST-');
+      _cachedCollectorInfo = {
+        token,
+        id: data.id,
+        email,
+        site_id: data.site_id || 'MLA',
+        isTestUser: Boolean(isTestUser)
+      };
+      return _cachedCollectorInfo;
+    }
+  } catch (e) {
+    console.warn('[Mercado Pago Subscriptions] No se pudo obtener /users/me:', e.message);
+  }
+  return {
+    token,
+    id: null,
+    email: '',
+    site_id: 'MLA',
+    isTestUser: token.startsWith('TEST-')
+  };
+}
+
+async function testConnection(customToken = null, fetchImpl = global.fetch) {
   const token = (customToken && typeof customToken === 'string' && customToken.trim()) ? customToken.trim() : getAccessToken();
   if (!token) {
-    return { ok: false, error: 'No hay Access Token configurado en variables de entorno ni en la configuración.' };
+    return { ok: false, error: 'No hay MERCADO_PAGO_ACCESS_TOKEN configurado en las variables de entorno.' };
   }
-  const info = await getCollectorInfo(token);
+  const info = await getCollectorInfo(token, fetchImpl);
   if (!info || !info.id) {
     return { ok: false, error: 'No se pudo autenticar con Mercado Pago. Verificá que el Access Token sea válido.' };
   }
@@ -128,111 +183,193 @@ async function testConnection(customToken = null) {
   };
 }
 
-/**
- * Obtiene información sobre la cuenta que cobra (Collector) para saber si es Test User o Real User
- */
-async function getCollectorInfo(token) {
-  if (_cachedCollectorInfo && _cachedCollectorInfo.token === token) {
-    return _cachedCollectorInfo;
-  }
-  try {
-    const res = await fetch('https://api.mercadopago.com/users/me', {
-      headers: { 'Authorization': `Bearer ${token}` }
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const email = data.email || '';
-      const isTestUser = email.endsWith('@testuser.com') || email.startsWith('test_user_') || token.startsWith('TEST-');
-      _cachedCollectorInfo = {
-        token,
-        id: data.id,
-        email: email,
-        site_id: data.site_id || 'MLA',
-        isTestUser: Boolean(isTestUser)
-      };
-      return _cachedCollectorInfo;
-    }
-  } catch (e) {
-    console.warn('[Mercado Pago] No se pudo obtener /users/me:', e.message);
-  }
-  return {
-    token,
-    id: null,
-    email: '',
-    site_id: 'MLA',
-    isTestUser: token.startsWith('TEST-')
-  };
-}
-
-/**
- * Crea o recupera un usuario comprador de prueba en Mercado Pago para Sandbox
- */
-async function getOrGenerateTestBuyer(token) {
-  if (_customCredentials.testBuyerEmail) {
-    return _customCredentials.testBuyerEmail;
-  }
-  if (_cachedTestBuyer && _cachedTestBuyer.email) {
-    return _cachedTestBuyer.email;
-  }
+async function getOrGenerateTestBuyer(token, fetchImpl = global.fetch) {
+  const overrideEmail = getTestBuyerEmailOverride();
+  if (overrideEmail) return overrideEmail;
+  if (_cachedTestBuyer && _cachedTestBuyer.email) return _cachedTestBuyer.email;
 
   try {
-    const res = await fetch('https://api.mercadopago.com/users/test_user', {
+    const res = await fetchImpl(`${MP_API_BASE}/users/test_user`, {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${token}`,
+        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ site_id: 'MLA', description: 'CAPFIT Test Buyer' })
     });
 
-    if (res.ok) {
+    if (res && res.ok) {
       const data = await res.json();
       if (data && data.email) {
         _cachedTestBuyer = data;
-        _customCredentials.testBuyerEmail = data.email;
-        saveCredentialsToDisk(_customCredentials);
-        console.log(`[Mercado Pago] Test user comprador generado con éxito: ${data.email}`);
-        // Breve pausa para propagación del nuevo usuario en microservicios de Mercado Pago
-        await new Promise(resolve => setTimeout(resolve, 1200));
+        _runtimeOverrides.testBuyerEmail = data.email;
+        await new Promise(resolve => setTimeout(resolve, 1000));
         return data.email;
       }
     }
   } catch (e) {
-    console.warn('[Mercado Pago] No se pudo generar test buyer automáticamente:', e.message);
+    console.warn('[Mercado Pago Subscriptions] No se pudo generar test buyer:', e.message);
   }
   return null;
 }
 
 /**
- * Crea o inicializa la suscripción recurrente en Mercado Pago (Preapproval)
+ * Cancela un PreApproval en la API oficial de Mercado Pago (SUB-02).
+ * Si MP falla (salvo que ya estuviera cancelado/404), lanza error para impedir doble cobro silencioso.
  */
-async function createSubscriptionPreapproval({ planId, storeId, payerEmail, backUrl, host }) {
-  const cleanPlanId = String(planId || 'free').toLowerCase();
-  const plan = StoreManager.getPlanDetails(cleanPlanId);
+async function cancelMercadoPagoPreapproval(preapprovalId, token, fetchImpl = global.fetch) {
+  if (!preapprovalId || preapprovalId === 'free_tier' || String(preapprovalId).startsWith('sim_')) {
+    return { ok: true, skipped: true };
+  }
+  if (!token) {
+    const err = new Error('No se puede cancelar la suscripción activa porque falta MERCADO_PAGO_ACCESS_TOKEN en el servidor.');
+    err.status = 503;
+    err.code = 'MP_TOKEN_MISSING';
+    throw err;
+  }
+
+  const res = await fetchImpl(`${MP_API_BASE}/preapproval/${encodeURIComponent(String(preapprovalId))}`, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ status: 'cancelled' })
+  });
+
+  if (res && (res.ok || res.status === 404)) {
+    return { ok: true, preapprovalId: String(preapprovalId) };
+  }
+
+  const errBody = res ? await res.json().catch(() => ({})) : {};
+  const msg = String(errBody.message || errBody.error || `HTTP ${res ? res.status : 'NETWORK'}`);
+  // Si MP indica que ya está cancelado, considerarlo exitoso
+  if (/already\s+cancelled|cannot\s+cancel.*cancelled|status.*cancelled/i.test(msg)) {
+    return { ok: true, alreadyCancelled: true, preapprovalId: String(preapprovalId) };
+  }
+
+  const err = new Error(`Mercado Pago no confirmó la cancelación del débito automático (${preapprovalId}): ${msg}. No se modificó el estado para evitar doble cobro.`);
+  err.status = 502;
+  err.code = 'MP_CANCEL_FAILED';
+  throw err;
+}
+
+/**
+ * Construye una `back_url` válida con query params ANTES de `#suscripcion` (SUB-04).
+ */
+function buildSubscriptionBackUrl({ storeId, planId, backUrl, host }) {
+  if (backUrl && /^https:\/\//i.test(String(backUrl).trim())) {
+    return String(backUrl).trim();
+  }
+  const cleanHost = String(host || '').toLowerCase().split(':')[0].trim();
+  const useAdminDomain =
+    !cleanHost ||
+    cleanHost.includes('localhost') ||
+    cleanHost.includes('127.0.0.1') ||
+    cleanHost.endsWith('.capfit.store');
+
+  const base = useAdminDomain
+    ? 'https://admin.capfit.store/'
+    : `https://${cleanHost}/admin`;
+
+  return `${base}?sub_return=1&plan=${encodeURIComponent(planId)}&store=${encodeURIComponent(storeId)}#suscripcion`;
+}
+
+/**
+ * Aplica la activación verificada de un plan pago en la tienda (usado por webhook y verifyPendingSubscription).
+ * Cancela automáticamente el PreApproval anterior si la tienda estaba en otro plan pago (SUB-02 / SUB-03).
+ */
+async function activateVerifiedSubscriptionPlan({ store, plan, preapprovalId, payerEmail, token, fetchImpl = global.fetch }) {
+  const previousPreapprovalId = store.preapprovalId || store.subscriptionId;
+  const newPreapprovalId = String(preapprovalId);
+
+  // Si la tienda tenía una suscripción paga anterior distinta, cancelarla en MP para evitar doble cobro
+  if (
+    previousPreapprovalId &&
+    previousPreapprovalId !== newPreapprovalId &&
+    previousPreapprovalId !== 'free_tier' &&
+    !String(previousPreapprovalId).startsWith('sim_')
+  ) {
+    try {
+      await cancelMercadoPagoPreapproval(previousPreapprovalId, token, fetchImpl);
+    } catch (cancelOldErr) {
+      console.warn(`[Mercado Pago Subscriptions] Aviso cancelando preapproval anterior ${previousPreapprovalId}:`, cancelOldErr.message);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const expiresAtIso = addDaysIso(BILLING_CYCLE_DAYS);
+
+  const updated = await StoreManager.updateStoreAndSync(store.id, {
+    plan: plan.name,
+    planId: plan.id,
+    aiMonthlyLimit: plan.generations_per_month,
+    subscriptionStatus: 'active',
+    subscriptionId: newPreapprovalId,
+    preapprovalId: newPreapprovalId,
+    pendingPreapprovalId: null,
+    pendingPlanId: null,
+    payerEmail: payerEmail || store.payerEmail || null,
+    subscribedAt: nowIso,
+    subscriptionExpiresAt: expiresAtIso,
+    gracePeriodEndsAt: null
+  });
+
+  return updated;
+}
+
+/**
+ * Crea o inicializa la suscripción recurrente en Mercado Pago (PreApproval).
+ * - Valida el plan de forma estricta (`getPlanDetailsStrict`, SUB-01).
+ * - Si el usuario elige FREE, delega en `cancelSubscription` para cancelar primero el PreApproval en MP (SUB-02).
+ * - Guarda `pendingPreapprovalId` / `pendingPlanId` SIN sobrescribir el plan ni el `preapprovalId` activo (SUB-03).
+ * - Sin fallback de email personal ni simulador falso (SUB-07).
+ */
+async function createSubscriptionPreapproval({ planId, storeId, payerEmail, backUrl, host, fetchImpl = global.fetch }) {
+  const cleanPlanId = String(planId || '').trim().toLowerCase();
+  const plan = StoreManager.getPlanDetailsStrict(cleanPlanId);
   if (!plan) {
-    throw new Error(`Plan "${planId}" no encontrado en el catálogo.`);
+    const err = new Error(`Plan "${planId}" no encontrado en el catálogo oficial.`);
+    err.status = 400;
+    err.code = 'INVALID_PLAN';
+    throw err;
   }
 
-  const store = StoreManager.getStoreById(storeId);
+  const store = StoreManager.getStoreById(storeId) || await StoreManager.getStorePublic(storeId);
   if (!store) {
-    throw new Error(`Tienda "${storeId}" no encontrada.`);
+    const err = new Error(`Tienda "${storeId}" no encontrada.`);
+    err.status = 404;
+    throw err;
   }
 
-  // 1. Plan FREE: Se activa de manera instantánea y gratuita sin pasar por pasarela
-  if (cleanPlanId === 'free' || plan.price_monthly_ars === 0) {
-    const updated = StoreManager.updateStore(store.id, {
+  // 1. Plan FREE: Si tiene suscripción paga activa, cancelar en MP respetando el ciclo abonado (SUB-02)
+  if (plan.id === 'free' || plan.price_monthly_ars === 0) {
+    const hasPaidActiveSub = Boolean(
+      store.preapprovalId &&
+      store.preapprovalId !== 'free_tier' &&
+      !String(store.preapprovalId).startsWith('sim_')
+    );
+    if (hasPaidActiveSub) {
+      return cancelSubscription(store.id, { fetchImpl });
+    }
+
+    const updated = await StoreManager.updateStoreAndSync(store.id, {
       plan: plan.name,
       planId: plan.id,
       aiMonthlyLimit: plan.generations_per_month,
       subscriptionStatus: 'active',
       subscriptionId: 'free_tier',
       preapprovalId: null,
+      pendingPreapprovalId: null,
+      pendingPlanId: null,
+      subscriptionExpiresAt: null,
+      gracePeriodEndsAt: null,
       subscribedAt: new Date().toISOString()
     });
 
     return {
       ok: true,
-      plan: plan,
+      plan,
       store: updated,
       type: 'free_instant_activation',
       message: 'Plan FREE activado exitosamente.',
@@ -240,344 +377,632 @@ async function createSubscriptionPreapproval({ planId, storeId, payerEmail, back
     };
   }
 
-  // 2. Planes de Pago (STARTER, GROWTH, PRO, ENTERPRISE)
+  // 2. Planes de Pago (STARTER, GROWTH, PRO, ENTERPRISE): Exige token oficial de MP (cero simuladores, SUB-07)
   const token = getAccessToken();
-  let domain = host;
-  if (!domain || domain.includes('localhost') || domain.includes('127.0.0.1')) {
-    domain = (store.subdomain ? `${store.subdomain}.capfit.store` : 'capfit.store');
+  if (!token) {
+    const err = new Error('MERCADO_PAGO_ACCESS_TOKEN no está configurado en el servidor. No se puede iniciar el débito automático.');
+    err.status = 503;
+    err.code = 'MP_SUBSCRIPTIONS_NOT_CONFIGURED';
+    throw err;
   }
-  const returnUrl = backUrl || `https://${domain}/#suscripcion?status=approved&plan=${plan.id}&store=${store.id}`;
+
+  const returnUrl = buildSubscriptionBackUrl({ storeId: store.id, planId: plan.id, backUrl, host });
   const externalReference = `sub_${store.id}_${plan.id}_${Date.now()}`;
+  const collector = await getCollectorInfo(token, fetchImpl);
 
-  // Si hay Access Token configurado de Mercado Pago, llamamos a la API oficial de Preapproval
-  if (token) {
-    try {
-      const collector = await getCollectorInfo(token);
-      let effectiveEmail = (payerEmail || '').trim();
+  let effectiveEmail = String(payerEmail || '').trim().toLowerCase();
 
-      if (collector.isTestUser) {
-        // En modo Sandbox (el vendedor es un test user), el comprador DEBE ser un test user y NO el collector
-        if (!effectiveEmail || !effectiveEmail.endsWith('@testuser.com') || effectiveEmail === collector.email) {
-          const testBuyerEmail = await getOrGenerateTestBuyer(token);
-          effectiveEmail = testBuyerEmail || `test_user_buyer_${Date.now()}@testuser.com`;
-        }
-      } else {
-        // En modo Producción, el email debe ser un email real de comprador
-        if (!effectiveEmail || effectiveEmail.endsWith('.shop') || effectiveEmail.includes('ejemplo.com')) {
-          effectiveEmail = (store.ownerEmail && !store.ownerEmail.endsWith('.shop')) ? store.ownerEmail : 'lucasg33322@gmail.com';
-        }
+  if (collector.isTestUser) {
+    if (!effectiveEmail || !effectiveEmail.endsWith('@testuser.com') || effectiveEmail === collector.email) {
+      const testBuyerEmail = await getOrGenerateTestBuyer(token, fetchImpl);
+      if (!testBuyerEmail) {
+        const err = new Error('No se pudo obtener un comprador de prueba (@testuser.com) de Mercado Pago. Configurá MERCADO_PAGO_TEST_BUYER_EMAIL.');
+        err.status = 400;
+        err.code = 'TEST_BUYER_REQUIRED';
+        throw err;
       }
+      effectiveEmail = testBuyerEmail;
+    }
+  } else {
+    // SUB-07: Jamás usar un email personal hardcodeado; usar el email real del usuario o del dueño de la tienda
+    if (!isValidEmailFormat(effectiveEmail)) {
+      effectiveEmail = isValidEmailFormat(store.ownerEmail) ? String(store.ownerEmail).trim().toLowerCase() : '';
+    }
+    if (!effectiveEmail) {
+      const err = new Error('Se requiere un correo electrónico real y válido para generar la suscripción en Mercado Pago.');
+      err.status = 400;
+      err.code = 'PAYER_EMAIL_REQUIRED';
+      throw err;
+    }
+    if (collector.email && effectiveEmail === collector.email.toLowerCase()) {
+      const err = new Error('El correo del pagador no puede coincidir con la cuenta cobradora de CapFit en Mercado Pago.');
+      err.status = 400;
+      err.code = 'PAYER_SAME_AS_COLLECTOR';
+      throw err;
+    }
+  }
 
-      const payload = {
-        reason: `Suscripción Mensual CAPFIT - Plan ${plan.name} (${store.name})`,
-        auto_recurring: {
-          frequency: 1,
-          frequency_type: 'months',
-          transaction_amount: Number(plan.price_monthly_ars),
-          currency_id: 'ARS'
-        },
-        back_url: returnUrl,
-        payer_email: effectiveEmail,
-        external_reference: externalReference
-      };
+  const payload = {
+    reason: `Suscripción Mensual CAPFIT - Plan ${plan.name} (${store.name})`,
+    auto_recurring: {
+      frequency: 1,
+      frequency_type: 'months',
+      transaction_amount: Number(plan.price_monthly_ars),
+      currency_id: 'ARS'
+    },
+    back_url: returnUrl,
+    payer_email: effectiveEmail,
+    external_reference: externalReference
+  };
 
-      console.log(`[Mercado Pago] Creando preapproval para store=${store.id} plan=${plan.name} monto=$${plan.price_monthly_ars} ARS (payer=${effectiveEmail}, collector=${collector.email || collector.id})...`);
+  let mpResponse = await fetchImpl(`${MP_API_BASE}/preapproval`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
 
-      let mpResponse = await fetch('https://api.mercadopago.com/preapproval', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(payload)
-      });
+  let mpData = await mpResponse.json().catch(() => ({}));
 
-      let mpData = await mpResponse.json();
-
-      // Manejo y reintento inteligente si la API reporta inconsistencia o retardo de propagación
-      if (!mpResponse.ok) {
-        console.warn(`⚠️ [Mercado Pago] Petición inicial falló (${mpResponse.status}):`, mpData);
-        await new Promise(r => setTimeout(r, 1000));
-
-        let retryRes = await fetch('https://api.mercadopago.com/preapproval', {
+  if (!mpResponse.ok && collector.isTestUser) {
+    const rawErr = JSON.stringify(mpData);
+    if (rawErr.includes('Both payer and collector must be real or test users') || rawErr.includes('User bad request')) {
+      _runtimeOverrides.testBuyerEmail = '';
+      _cachedTestBuyer = null;
+      const freshBuyer = await getOrGenerateTestBuyer(token, fetchImpl);
+      if (freshBuyer) {
+        payload.payer_email = freshBuyer;
+        effectiveEmail = freshBuyer;
+        const retryRes = await fetchImpl(`${MP_API_BASE}/preapproval`, {
           method: 'POST',
           headers: {
-            'Authorization': `Bearer ${token}`,
+            Authorization: `Bearer ${token}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify(payload)
         });
-
-        if (retryRes.ok) {
+        if (retryRes && retryRes.ok) {
           mpResponse = retryRes;
-          mpData = await retryRes.json();
-          console.log('[Mercado Pago] Reintento exitoso!');
-        } else {
-          // Si el error es de incompatibilidad de usuarios, generar test buyer fresco
-          const rawErr = JSON.stringify(mpData);
-          if (rawErr.includes('Both payer and collector must be real or test users') || rawErr.includes('User bad request')) {
-            console.log('[Mercado Pago] Generando comprador de prueba fresco...');
-            _customCredentials.testBuyerEmail = '';
-            _cachedTestBuyer = null;
-            const freshBuyer = await getOrGenerateTestBuyer(token);
-            if (freshBuyer) {
-              payload.payer_email = freshBuyer;
-              effectiveEmail = freshBuyer;
-              await new Promise(r => setTimeout(r, 1200));
-              const finalRetry = await fetch('https://api.mercadopago.com/preapproval', {
-                method: 'POST',
-                headers: {
-                  'Authorization': `Bearer ${token}`,
-                  'Content-Type': 'application/json'
-                },
-                body: JSON.stringify(payload)
-              });
-              if (finalRetry.ok) {
-                mpResponse = finalRetry;
-                mpData = await finalRetry.json();
-                console.log('[Mercado Pago] Reintento con test buyer nuevo exitoso!');
-              }
-            }
-          }
+          mpData = await retryRes.json().catch(() => ({}));
         }
       }
-
-      if (mpResponse.ok && (mpData.init_point || mpData.id)) {
-        // Registrar suscripción preliminar como 'pending'
-        StoreManager.updateStore(store.id, {
-          preapprovalId: mpData.id,
-          subscriptionStatus: 'pending',
-          payerEmail: effectiveEmail
-        });
-
-        return {
-          ok: true,
-          plan: plan,
-          amount_ars: plan.price_monthly_ars,
-          preapproval_id: mpData.id,
-          init_point: mpData.init_point,
-          sandbox_init_point: mpData.sandbox_init_point || mpData.init_point,
-          external_reference: externalReference,
-          mode: collector.isTestUser ? 'sandbox' : 'production',
-          test_buyer: _cachedTestBuyer ? { email: _cachedTestBuyer.email } : null
-        };
-      }
-
-      const errMsg = (mpData && (mpData.message || mpData.error)) || `HTTP ${mpResponse.status}`;
-      console.error('[Mercado Pago] Error en respuesta de preapproval:', mpData);
-      throw new Error(`Error en Mercado Pago: ${errMsg}`);
-    } catch (mpError) {
-      console.error('[Mercado Pago] Excepción en createSubscriptionPreapproval:', mpError.message);
-      throw mpError;
     }
   }
 
-  // 3. Modo Simulación / Prueba guiada si todavía no se cargó el token en variables de entorno
-  console.log(`[Mercado Pago] Modo simulación para plan=${plan.name} ($${plan.price_monthly_ars} ARS)`);
-  const simulatedId = `sim_sub_${store.id}_${plan.id}_${Date.now()}`;
+  if (mpResponse && mpResponse.ok && (mpData.init_point || mpData.id)) {
+    // SUB-03 & SUB-06: Guardar en campos pendientes SIN pisar plan/estado/preapprovalId activo y esperar Firestore
+    await StoreManager.updateStoreAndSync(store.id, {
+      pendingPreapprovalId: String(mpData.id),
+      pendingPlanId: plan.id,
+      payerEmail: effectiveEmail
+    });
 
-  return {
-    ok: true,
-    simulated: true,
-    plan: plan,
-    amount_ars: plan.price_monthly_ars,
-    preapproval_id: simulatedId,
-    init_point: null,
-    simulated_url: `${returnUrl}&simulated=true&preapproval_id=${simulatedId}`,
-    message: `Plan ${plan.name} ($${plan.price_monthly_ars.toLocaleString('es-AR')} ARS/mes) preparado para checkout de Mercado Pago.`,
-    note: 'Configurá tu MERCADO_PAGO_ACCESS_TOKEN en el botón "Mercado Pago Config" para usar el checkout en vivo de Mercado Pago.'
-  };
+    return {
+      ok: true,
+      plan,
+      amount_ars: plan.price_monthly_ars,
+      preapproval_id: mpData.id,
+      init_point: mpData.init_point,
+      sandbox_init_point: mpData.sandbox_init_point || mpData.init_point,
+      external_reference: externalReference,
+      back_url: returnUrl,
+      mode: collector.isTestUser ? 'sandbox' : 'production'
+    };
+  }
+
+  const errMsg = (mpData && (mpData.message || mpData.error)) || `HTTP ${mpResponse ? mpResponse.status : 'NETWORK'}`;
+  const err = new Error(`Error al crear suscripción en Mercado Pago: ${errMsg}`);
+  err.status = 502;
+  throw err;
 }
 
 /**
- * Procesa el Webhook de Mercado Pago para suscripciones recurrentes
- * Valida la firma HMAC, consulta el estado real en la API de Mercado Pago y activa el plan en Firestore
- * @param {Object} body Payload enviado por Mercado Pago
- * @param {Object} headers Cabeceras HTTP de la petición
- * @param {Object} query Parámetros URL (data.id, type, topic)
+ * Consulta una suscripción directamente en la API oficial de Mercado Pago (`GET /preapproval/{id}`)
  */
-async function processWebhook(body, headers = {}, query = {}) {
+async function fetchPreapprovalFromMp(preapprovalId, token, fetchImpl = global.fetch) {
+  const res = await fetchImpl(`${MP_API_BASE}/preapproval/${encodeURIComponent(String(preapprovalId))}`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    }
+  });
+  if (!res || !res.ok) {
+    const errBody = res ? await res.json().catch(() => ({})) : {};
+    const err = new Error(errBody.message || `Mercado Pago devolvió HTTP ${res ? res.status : 'NETWORK'} al consultar preapproval ${preapprovalId}`);
+    err.status = res && res.status === 404 ? 404 : 502;
+    throw err;
+  }
+  return res.json();
+}
+
+/**
+ * Consulta un cobro recurrente autorizado (`GET /authorized_payments/{id}`) para eventos `subscription_authorized_payment` (SUB-05)
+ */
+async function fetchAuthorizedPaymentFromMp(authorizedPaymentId, token, fetchImpl = global.fetch) {
+  const res = await fetchImpl(`${MP_API_BASE}/authorized_payments/${encodeURIComponent(String(authorizedPaymentId))}`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    }
+  });
+  if (!res || !res.ok) {
+    const errBody = res ? await res.json().catch(() => ({})) : {};
+    const err = new Error(errBody.message || `Mercado Pago devolvió HTTP ${res ? res.status : 'NETWORK'} al consultar authorized_payment ${authorizedPaymentId}`);
+    err.status = res && res.status === 404 ? 404 : 502;
+    throw err;
+  }
+  return res.json();
+}
+
+function validatePlanAmountAndCurrency(plan, amountRaw, currencyRaw) {
+  if (currencyRaw && String(currencyRaw).toUpperCase() !== 'ARS') {
+    const err = new Error(`Moneda inválida en suscripción (${currencyRaw}); se esperaba ARS.`);
+    err.status = 400;
+    err.code = 'SUBSCRIPTION_CURRENCY_MISMATCH';
+    throw err;
+  }
+  if (plan.price_monthly_ars > 0) {
+    const paidAmount = Number(amountRaw);
+    if (!Number.isFinite(paidAmount) || paidAmount + 1 < Number(plan.price_monthly_ars)) {
+      const err = new Error(`Monto de suscripción ($${paidAmount}) inferior al precio oficial del plan ${plan.name} ($${plan.price_monthly_ars} ARS).`);
+      err.status = 400;
+      err.code = 'SUBSCRIPTION_AMOUNT_MISMATCH';
+      throw err;
+    }
+  }
+}
+
+/**
+ * Procesa Webhooks de Mercado Pago para suscripciones (`subscription_preapproval` y `subscription_authorized_payment`).
+ * SEC-01:
+ * - Valida HMAC-SHA256 + ventana `ts` (obligatoria en producción).
+ * - Consulta SIEMPRE la API real de MP (nunca confía en `body.status` ni `body.external_reference`).
+ * - Valida moneda ARS y monto oficial del plan.
+ * - Aplica idempotencia distribuida (`FirebaseDb.claimWebhookEvent`).
+ * SUB-05:
+ * - Renueva `subscriptionExpiresAt` (+30d) en cobros aprobados y activa período de gracia de 7 días ante cobro fallido.
+ */
+async function processWebhook(body = {}, headers = {}, query = {}, options = {}) {
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const webhookSecret = options.webhookSecret !== undefined ? options.webhookSecret : getWebhookSecret();
+
   try {
-    const topic = body.type || body.topic || query.type || query.topic || '';
-    const eventId = (body.data && body.data.id) || query.id || query['data.id'] || body.id;
+    const topic = String(body.type || body.topic || query.type || query.topic || '').toLowerCase().trim();
+    const eventId = String((body.data && body.data.id) || query['data.id'] || query.id || body.id || '').trim();
 
-    console.log(`[Mercado Pago Webhook] Recibido topic="${topic}" id="${eventId}" action="${body.action || ''}"`);
-
-    // Validar firma de seguridad x-signature si el secret está disponible
-    const signature = headers['x-signature'];
-    const requestId = headers['x-request-id'];
-    const secret = getWebhookSecret();
-
-    if (secret && signature && requestId) {
-      const isValid = verifyWebhookSignature({ signature, requestId, eventId, secret });
-      if (!isValid) {
-        console.warn('⚠️ [Mercado Pago Webhook] Firma HMAC inválida. Descartando petición sospechosa.');
-        return { ok: false, error: 'Invalid HMAC signature' };
-      }
+    if (!topic) {
+      return { ok: true, status: 200, ignored: true, reason: 'Webhook sin topic especificado.' };
     }
 
-    // Identificar si el evento corresponde a suscripciones recurrentes (preapproval)
-    const isSubscription = topic.includes('preapproval') || topic.includes('subscription');
+    const isPreapprovalEvent = topic === 'subscription_preapproval' || topic === 'preapproval';
+    const isAuthorizedPaymentEvent = topic === 'subscription_authorized_payment';
 
-    if (!isSubscription && topic !== 'payment') {
-      return { ok: true, ignored: true, reason: `Evento "${topic}" no requiere acción en suscripciones.` };
+    if (!isPreapprovalEvent && !isAuthorizedPaymentEvent) {
+      return { ok: true, status: 200, ignored: true, reason: `Evento "${topic}" no corresponde a suscripciones.` };
     }
 
-    let preapprovalData = null;
+    if (!eventId) {
+      return { ok: false, status: 400, code: 'WEBHOOK_EVENT_ID_MISSING', error: 'Notificación de suscripción sin data.id.' };
+    }
+
+    // 1. Verificación criptográfica HMAC-SHA256 + anti-replay `ts` (SEC-01)
+    const sigCheck = verifyMercadoPagoWebhookSignature({
+      headers,
+      dataId: eventId,
+      secret: webhookSecret
+    });
+    if (!sigCheck.valid) {
+      return {
+        ok: false,
+        status: sigCheck.status || 401,
+        code: sigCheck.code || 'WEBHOOK_SIGNATURE_INVALID',
+        error: sigCheck.error || 'Firma HMAC inválida.'
+      };
+    }
+
     const token = getAccessToken();
+    if (!token) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'MP_TOKEN_MISSING',
+        error: 'MERCADO_PAGO_ACCESS_TOKEN no configurado para verificar la suscripción contra Mercado Pago.'
+      };
+    }
 
-    // Consultar el estado real de la suscripción a Mercado Pago
-    if (isSubscription && eventId && token) {
+    // ── RAMA A: Evento de cobro recurrente mensual (`subscription_authorized_payment`, SUB-05) ──
+    if (isAuthorizedPaymentEvent) {
+      const authPayment = await fetchAuthorizedPaymentFromMp(eventId, token, fetchImpl);
+      const mpPayStatus = String(authPayment.status || '').toLowerCase().trim();
+      let extRef = authPayment.external_reference || '';
+      let preapprovalId = authPayment.preapproval_id ? String(authPayment.preapproval_id) : '';
+
+      if (!extRef && preapprovalId) {
+        const linkedPreapproval = await fetchPreapprovalFromMp(preapprovalId, token, fetchImpl);
+        extRef = linkedPreapproval && linkedPreapproval.external_reference ? linkedPreapproval.external_reference : '';
+      }
+
+      const parsedRef = parseSubscriptionExternalReference(extRef);
+      if (!parsedRef) {
+        return { ok: false, status: 400, code: 'INVALID_EXTERNAL_REFERENCE', error: 'El cobro recurrente no posee una external_reference válida de CapFit.' };
+      }
+
+      const store = StoreManager.getStoreById(parsedRef.storeId) || await StoreManager.getStorePublic(parsedRef.storeId);
+      if (!store) {
+        return { ok: false, status: 404, error: `Tienda "${parsedRef.storeId}" no encontrada.` };
+      }
+      const plan = StoreManager.getPlanDetailsStrict(parsedRef.planId);
+      if (!plan) {
+        return { ok: false, status: 400, code: 'INVALID_PLAN', error: `Plan "${parsedRef.planId}" inválido.` };
+      }
+
+      const idempotencyKey = `mp_sub_authpay_${parsedRef.storeId}_${eventId}_${mpPayStatus}`;
+      const claim = await FirebaseDb.claimWebhookEvent(idempotencyKey, {
+        type: 'subscription_authorized_payment',
+        storeId: store.id,
+        eventId,
+        status: mpPayStatus
+      });
+      if (claim && claim.duplicate) {
+        return { ok: true, status: 200, idempotent: true, alreadyProcessed: true, storeId: store.id, status: mpPayStatus };
+      }
+
       try {
-        const client = getClient();
-        const preApprovalClient = new PreApproval(client);
-        preapprovalData = await preApprovalClient.get({ id: String(eventId) });
-      } catch (err) {
-        console.warn(`[Mercado Pago Webhook] No se pudo consultar preapproval ${eventId}:`, err.message);
-      }
-    }
-
-    // Si viene en el body directamente o tras consulta
-    const status = (preapprovalData && preapprovalData.status) || body.status || (body.data && body.data.status);
-    const extRef = (preapprovalData && preapprovalData.external_reference) || body.external_reference || '';
-
-    // Parsear external_reference esperado: "sub_{storeId}_{planId}_{timestamp}"
-    let targetStoreId = null;
-    let targetPlanId = null;
-
-    if (extRef && extRef.startsWith('sub_')) {
-      const parts = extRef.split('_');
-      if (parts.length >= 3) {
-        targetStoreId = parts[1];
-        targetPlanId = parts[2];
-      }
-    }
-
-    // Si la suscripción fue autorizada/aprobada, activar el plan en la tienda
-    if (status === 'authorized' || status === 'approved') {
-      if (targetStoreId && targetPlanId) {
-        const plan = StoreManager.getPlanDetails(targetPlanId);
-        if (plan) {
-          console.log(`🎉 [Mercado Pago Webhook] ¡Suscripción aprobada! Activando plan "${plan.name}" en tienda "${targetStoreId}" (${plan.generations_per_month} generaciones)...`);
-          StoreManager.updateStore(targetStoreId, {
+        if (mpPayStatus === 'approved' || mpPayStatus === 'processed' || mpPayStatus === 'accredited') {
+          validatePlanAmountAndCurrency(plan, authPayment.transaction_amount, authPayment.currency_id);
+          const renewedExpiresAt = addDaysIso(BILLING_CYCLE_DAYS);
+          await StoreManager.updateStoreAndSync(store.id, {
             plan: plan.name,
             planId: plan.id,
             aiMonthlyLimit: plan.generations_per_month,
             subscriptionStatus: 'active',
-            subscriptionId: String(eventId),
-            preapprovalId: String(eventId),
-            subscribedAt: new Date().toISOString()
+            preapprovalId: preapprovalId || store.preapprovalId || null,
+            subscriptionExpiresAt: renewedExpiresAt,
+            gracePeriodEndsAt: null
           });
-
           return {
             ok: true,
-            action: 'plan_activated',
-            storeId: targetStoreId,
+            status: 200,
+            action: 'subscription_renewed',
+            storeId: store.id,
             plan: plan.name,
-            limit: plan.generations_per_month
+            subscriptionExpiresAt: renewedExpiresAt
           };
         }
+
+        if (mpPayStatus === 'rejected' || mpPayStatus === 'cancelled' || mpPayStatus === 'payment_failed') {
+          const nowIso = new Date().toISOString();
+          const graceEndsAt = addDaysIso(GRACE_PERIOD_DAYS);
+          await StoreManager.updateStoreAndSync(store.id, {
+            subscriptionStatus: 'grace_period',
+            subscriptionExpiresAt: store.subscriptionExpiresAt && new Date(store.subscriptionExpiresAt).getTime() < Date.now()
+              ? store.subscriptionExpiresAt
+              : nowIso,
+            gracePeriodEndsAt: graceEndsAt
+          });
+          return {
+            ok: true,
+            status: 200,
+            action: 'grace_period_activated',
+            storeId: store.id,
+            gracePeriodEndsAt: graceEndsAt
+          };
+        }
+
+        return { ok: true, status: 200, received: true, mpStatus: mpPayStatus };
+      } catch (err) {
+        await FirebaseDb.releaseWebhookEvent(idempotencyKey).catch(() => {});
+        throw err;
       }
-    } else if (status === 'cancelled' || status === 'paused') {
-      if (targetStoreId) {
-        console.log(`⚠️ [Mercado Pago Webhook] Suscripción cancelada/pausada para tienda "${targetStoreId}". Degradando a plan FREE.`);
-        StoreManager.updateStore(targetStoreId, {
-          plan: 'FREE',
-          planId: 'free',
-          aiMonthlyLimit: 20,
-          subscriptionStatus: status,
-          preapprovalId: null
+    }
+
+    // ── RAMA B: Evento de cambio de estado de suscripción (`subscription_preapproval`) ──
+    const preapprovalData = await fetchPreapprovalFromMp(eventId, token, fetchImpl);
+    const mpStatus = String(preapprovalData.status || '').toLowerCase().trim();
+    const extRef = preapprovalData.external_reference || '';
+
+    const parsedRef = parseSubscriptionExternalReference(extRef);
+    if (!parsedRef) {
+      return { ok: false, status: 400, code: 'INVALID_EXTERNAL_REFERENCE', error: 'La suscripción en Mercado Pago no posee una external_reference oficial de CapFit.' };
+    }
+
+    const store = StoreManager.getStoreById(parsedRef.storeId) || await StoreManager.getStorePublic(parsedRef.storeId);
+    if (!store) {
+      return { ok: false, status: 404, error: `Tienda "${parsedRef.storeId}" no encontrada.` };
+    }
+
+    const plan = StoreManager.getPlanDetailsStrict(parsedRef.planId);
+    if (!plan) {
+      return { ok: false, status: 400, code: 'INVALID_PLAN', error: `Plan "${parsedRef.planId}" inválido en external_reference.` };
+    }
+
+    const idempotencyKey = `mp_sub_preapp_${store.id}_${eventId}_${mpStatus}`;
+    const claim = await FirebaseDb.claimWebhookEvent(idempotencyKey, {
+      type: 'subscription_preapproval',
+      storeId: store.id,
+      planId: plan.id,
+      preapprovalId: eventId,
+      mpStatus
+    });
+    if (claim && claim.duplicate) {
+      return { ok: true, status: 200, idempotent: true, alreadyProcessed: true, storeId: store.id, plan: store.plan };
+    }
+
+    try {
+      if (mpStatus === 'authorized') {
+        const recurring = preapprovalData.auto_recurring || {};
+        validatePlanAmountAndCurrency(plan, recurring.transaction_amount, recurring.currency_id);
+
+        const updated = await activateVerifiedSubscriptionPlan({
+          store,
+          plan,
+          preapprovalId: eventId,
+          payerEmail: preapprovalData.payer_email || null,
+          token,
+          fetchImpl
         });
 
         return {
           ok: true,
-          action: 'plan_downgraded_to_free',
-          storeId: targetStoreId,
-          status
+          status: 200,
+          action: 'plan_activated',
+          storeId: updated.id,
+          plan: plan.name,
+          limit: plan.generations_per_month,
+          subscriptionExpiresAt: updated.subscriptionExpiresAt
         };
       }
-    }
 
-    return { ok: true, received: true, status: status || 'unhandled' };
+      if (mpStatus === 'paused') {
+        // Solo afectar si este preapproval corresponde al activo de la tienda
+        const isCurrentActive = !store.preapprovalId || String(store.preapprovalId) === String(eventId);
+        if (!isCurrentActive) {
+          return { ok: true, status: 200, ignored: true, reason: 'El preapproval pausado no es el activo de la tienda.' };
+        }
+        const nowIso = new Date().toISOString();
+        const graceEndsAt = addDaysIso(GRACE_PERIOD_DAYS);
+        await StoreManager.updateStoreAndSync(store.id, {
+          subscriptionStatus: 'grace_period',
+          subscriptionExpiresAt: store.subscriptionExpiresAt && new Date(store.subscriptionExpiresAt).getTime() < Date.now()
+            ? store.subscriptionExpiresAt
+            : nowIso,
+          gracePeriodEndsAt: graceEndsAt
+        });
+        return {
+          ok: true,
+          status: 200,
+          action: 'grace_period_activated',
+          storeId: store.id,
+          gracePeriodEndsAt: graceEndsAt
+        };
+      }
+
+      if (mpStatus === 'cancelled') {
+        const isCurrentActive = !store.preapprovalId || String(store.preapprovalId) === String(eventId);
+        if (!isCurrentActive) {
+          // Si se canceló un intento pendiente, limpiarlo sin afectar el plan activo
+          if (store.pendingPreapprovalId && String(store.pendingPreapprovalId) === String(eventId)) {
+            await StoreManager.updateStoreAndSync(store.id, { pendingPreapprovalId: null, pendingPlanId: null });
+          }
+          return { ok: true, status: 200, ignored: true, reason: 'El preapproval cancelado no era el plan activo actual.' };
+        }
+
+        const hasRemainingPaidTime =
+          store.subscriptionExpiresAt &&
+          !isNaN(new Date(store.subscriptionExpiresAt).getTime()) &&
+          new Date(store.subscriptionExpiresAt).getTime() > Date.now();
+
+        if (hasRemainingPaidTime) {
+          await StoreManager.updateStoreAndSync(store.id, {
+            subscriptionStatus: 'cancelling',
+            preapprovalId: null
+          });
+          return {
+            ok: true,
+            status: 200,
+            action: 'cancellation_scheduled_at_period_end',
+            storeId: store.id,
+            cancelsAt: store.subscriptionExpiresAt
+          };
+        }
+
+        const freePlan = StoreManager.PLAN_CONFIG.Free;
+        await StoreManager.updateStoreAndSync(store.id, {
+          plan: freePlan.name,
+          planId: freePlan.id,
+          aiMonthlyLimit: freePlan.aiMonthlyLimit,
+          subscriptionStatus: 'active',
+          subscriptionId: 'free_tier',
+          preapprovalId: null,
+          subscriptionExpiresAt: null,
+          gracePeriodEndsAt: null
+        });
+
+        return {
+          ok: true,
+          status: 200,
+          action: 'plan_downgraded_to_free',
+          storeId: store.id
+        };
+      }
+
+      return { ok: true, status: 200, received: true, mpStatus };
+    } catch (processingErr) {
+      await FirebaseDb.releaseWebhookEvent(idempotencyKey).catch(() => {});
+      throw processingErr;
+    }
   } catch (err) {
-    console.error('[Mercado Pago Webhook] Excepción:', err);
-    return { ok: false, error: err.message };
+    console.error('[Mercado Pago Subscriptions Webhook] Error:', err.message);
+    return {
+      ok: false,
+      status: err.status || 502,
+      code: err.code || 'MP_WEBHOOK_ERROR',
+      error: err.message
+    };
   }
 }
 
 /**
- * Verifica la firma HMAC-SHA256 del webhook de Mercado Pago
+ * Verificación activa server-side al volver del checkout de Mercado Pago (SUB-04).
+ * Consulta directamente la API de MP para el `pendingPreapprovalId` o `preapprovalId` y activa si está `authorized`.
  */
-function verifyWebhookSignature({ signature, requestId, eventId, secret }) {
-  try {
-    const parts = signature.split(',');
-    let ts = '';
-    let hash = '';
-
-    for (const part of parts) {
-      const [k, v] = part.split('=');
-      if (k.trim() === 'ts') ts = v.trim();
-      if (k.trim() === 'v1') hash = v.trim();
-    }
-
-    if (!ts || !hash) return false;
-
-    const manifest = `id:${eventId};request-id:${requestId};ts:${ts};`;
-    const hmac = crypto.createHmac('sha256', secret);
-    hmac.update(manifest);
-    const calculatedHash = hmac.digest('hex');
-
-    return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(calculatedHash, 'hex'));
-  } catch (err) {
-    console.warn('[Mercado Pago] Error validando firma HMAC:', err.message);
-    return false;
+async function verifyPendingSubscription({ storeId, preapprovalId = null, fetchImpl = global.fetch }) {
+  const store = StoreManager.getStoreById(storeId) || await StoreManager.getStorePublic(storeId);
+  if (!store) {
+    const err = new Error(`Tienda "${storeId}" no encontrada.`);
+    err.status = 404;
+    throw err;
   }
+
+  const targetPreapprovalId = String(preapprovalId || store.pendingPreapprovalId || store.preapprovalId || '').trim();
+  if (!targetPreapprovalId || targetPreapprovalId === 'free_tier') {
+    await StoreManager.reconcileStoreSubscriptionState(store.id);
+    const fresh = StoreManager.getStoreById(store.id);
+    return {
+      ok: true,
+      verified: false,
+      subscriptionStatus: fresh.subscriptionStatus || 'active',
+      planId: (fresh.planId || fresh.plan || 'free').toLowerCase(),
+      store: fresh
+    };
+  }
+
+  const token = getAccessToken();
+  if (!token) {
+    const err = new Error('MERCADO_PAGO_ACCESS_TOKEN no configurado para verificar la suscripción.');
+    err.status = 503;
+    throw err;
+  }
+
+  const mpData = await fetchPreapprovalFromMp(targetPreapprovalId, token, fetchImpl);
+  const parsedRef = parseSubscriptionExternalReference(mpData.external_reference || '');
+  if (!parsedRef || String(parsedRef.storeId).toLowerCase() !== String(store.id).toLowerCase()) {
+    const err = new Error('La suscripción consultada no pertenece a esta tienda.');
+    err.status = 403;
+    throw err;
+  }
+
+  const plan = StoreManager.getPlanDetailsStrict(parsedRef.planId);
+  if (!plan) {
+    const err = new Error('Plan inválido en la suscripción de Mercado Pago.');
+    err.status = 400;
+    throw err;
+  }
+
+  const mpStatus = String(mpData.status || '').toLowerCase();
+  if (mpStatus === 'authorized') {
+    const recurring = mpData.auto_recurring || {};
+    validatePlanAmountAndCurrency(plan, recurring.transaction_amount, recurring.currency_id);
+
+    const updated = await activateVerifiedSubscriptionPlan({
+      store,
+      plan,
+      preapprovalId: targetPreapprovalId,
+      payerEmail: mpData.payer_email || null,
+      token,
+      fetchImpl
+    });
+
+    return {
+      ok: true,
+      verified: true,
+      activated: true,
+      mpStatus,
+      subscriptionStatus: updated.subscriptionStatus,
+      planId: updated.planId,
+      plan,
+      store: updated
+    };
+  }
+
+  return {
+    ok: true,
+    verified: true,
+    activated: false,
+    mpStatus,
+    subscriptionStatus: store.subscriptionStatus || 'active',
+    planId: (store.planId || store.plan || 'free').toLowerCase(),
+    store
+  };
 }
 
 /**
- * Cancela una suscripción recurrente en Mercado Pago y degrada la tienda a FREE
+ * Cancela la suscripción recurrente en Mercado Pago (SUB-02 / Q5):
+ * 1. Cancela primero el PreApproval en Mercado Pago (si falla, aborta para evitar doble cobro).
+ * 2. Si todavía queda ciclo pago vigente (`subscriptionExpiresAt > now`), marca `cancelling` manteniendo
+ *    la cuota y features del plan hasta esa fecha; luego `reconcileStoreSubscriptionState` baja a FREE.
+ * 3. Si no queda ciclo pago vigente, baja de inmediato a FREE.
  */
-async function cancelSubscription(storeId) {
-  const store = StoreManager.getStoreById(storeId);
-  if (!store) throw new Error('Tienda no encontrada');
+async function cancelSubscription(storeId, options = {}) {
+  const fetchImpl = options.fetchImpl || global.fetch;
+  const store = StoreManager.getStoreById(storeId) || await StoreManager.getStorePublic(storeId);
+  if (!store) {
+    const err = new Error('Tienda no encontrada.');
+    err.status = 404;
+    throw err;
+  }
 
   const preapprovalId = store.preapprovalId || store.subscriptionId;
   const token = getAccessToken();
 
-  if (preapprovalId && token && !preapprovalId.startsWith('sim_') && preapprovalId !== 'free_tier') {
-    try {
-      const client = getClient();
-      const preApprovalClient = new PreApproval(client);
-      await preApprovalClient.update({
-        id: preapprovalId,
-        body: { status: 'cancelled' }
-      });
-      console.log(`[Mercado Pago] Preapproval ${preapprovalId} cancelado exitosamente.`);
-    } catch (err) {
-      console.warn('[Mercado Pago] Nota al cancelar preapproval en MP:', err.message);
-    }
+  if (preapprovalId && preapprovalId !== 'free_tier' && !String(preapprovalId).startsWith('sim_')) {
+    await cancelMercadoPagoPreapproval(preapprovalId, token, fetchImpl);
   }
 
-  // Degradar la tienda al plan FREE (20 fotos/mes)
-  const updated = StoreManager.updateStore(store.id, {
-    plan: 'FREE',
-    planId: 'free',
-    aiMonthlyLimit: 20,
-    subscriptionStatus: 'cancelled',
-    preapprovalId: null
+  const expiresMs = store.subscriptionExpiresAt ? new Date(store.subscriptionExpiresAt).getTime() : NaN;
+  const hasRemainingCycle = !isNaN(expiresMs) && expiresMs > Date.now() && String(store.planId || store.plan || '').toLowerCase() !== 'free';
+
+  if (hasRemainingCycle) {
+    const updated = await StoreManager.updateStoreAndSync(store.id, {
+      subscriptionStatus: 'cancelling',
+      preapprovalId: null,
+      pendingPreapprovalId: null,
+      pendingPlanId: null
+    });
+
+    return {
+      ok: true,
+      scheduledDowngrade: true,
+      cancelsAt: updated.subscriptionExpiresAt,
+      message: `Débito automático cancelado en Mercado Pago. Conservás tu plan ${updated.plan} hasta el fin del período ya abonado y luego pasarás automáticamente a FREE.`,
+      store: updated
+    };
+  }
+
+  const freePlan = StoreManager.PLAN_CONFIG.Free;
+  const updated = await StoreManager.updateStoreAndSync(store.id, {
+    plan: freePlan.name,
+    planId: freePlan.id,
+    aiMonthlyLimit: freePlan.aiMonthlyLimit,
+    subscriptionStatus: 'active',
+    subscriptionId: 'free_tier',
+    preapprovalId: null,
+    pendingPreapprovalId: null,
+    pendingPlanId: null,
+    subscriptionExpiresAt: null,
+    gracePeriodEndsAt: null
   });
 
   return {
     ok: true,
-    message: 'Suscripción cancelada. La tienda volvió al plan FREE (20 generaciones/mes).',
+    scheduledDowngrade: false,
+    message: 'Suscripción cancelada en Mercado Pago. La tienda pasó al plan FREE (20 generaciones/mes).',
     store: updated
   };
 }
 
 module.exports = {
+  parseSubscriptionExternalReference,
+  buildSubscriptionBackUrl,
   createSubscriptionPreapproval,
   processWebhook,
+  verifyPendingSubscription,
   cancelSubscription,
+  cancelMercadoPagoPreapproval,
   setCredentials,
   getCredentialsStatus,
   testConnection,

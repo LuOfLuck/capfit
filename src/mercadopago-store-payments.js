@@ -2,36 +2,40 @@
  * CAPFIT — Módulo de Pagos Multi-Tenant con Mercado Pago (Checkout Pro Directo al Vendedor)
  *
  * Responsabilidades:
- * 1. OAuth 2.0 por tienda: Autorización con `state` firmado (HMAC), canje de `code` por credenciales
- *    del vendedor y renovación automática de `access_token` mediante `refresh_token`.
- * 2. Vinculación de credenciales manuales / de prueba por tienda (para testing inmediato en Sandbox o Producción).
+ * 1. OAuth 2.0 por tienda (`auth.mercadopago.com.ar/authorization`): estado firmado con HMAC
+ *    centralizado (SEC-04), `MP_REDIRECT_URI` fija en producción (PAY-07), canje de `code`
+ *    y renovación automática de `access_token` mediante `refresh_token`.
+ * 2. Vinculación de credenciales manuales por tienda validando SIEMPRE contra `/users/me` (PAY-04).
  * 3. Creación de preferencias de Mercado Pago Checkout Pro usando EXCLUSIVAMENTE el Access Token
- *    de la tienda correspondiente al subdominio, SIN `application_fee` ni comisiones de CapFit.
- * 4. Procesamiento idempotente de Webhooks (`POST /api/webhooks/mercadopago`) verificando el pago
- *    directamente contra la API de Mercado Pago con las credenciales de esa tienda, actualizando el
- *    estado de la orden (`Aprobado`, `Pendiente`, `Rechazado`, `Cancelado`, `Reembolsado`) y
- *    restaurando stock automáticamente si un pago pendiente pasa a rechazado/cancelado.
- *
- * IMPORTANTE: Este módulo NO modifica ni interfiere con `src/mercadopago-subscriptions.js`
- * (sistema de suscripciones mensuales de CapFit).
+ *    de la tienda correspondiente al subdominio, SIN `application_fee` ni comisiones de CapFit,
+ *    sin simuladores falsos (Q4) y con `auto_return`/`notification_url` seguros en localhost (PAY-08).
+ * 4. Procesamiento seguro e idempotente de Webhooks (`POST /api/webhooks/mercadopago`) con:
+ *    - Validación HMAC-SHA256 + ventana anti-replay `ts` (SEC-02).
+ *    - Verificación obligatoria contra la API oficial `/v1/payments/{id}` (cero bypass sandbox).
+ *    - Validación de total (subtotal + envío) y moneda `ARS` (PAY-06).
+ *    - Idempotencia distribuida (`claimWebhookEvent` en Firestore + `processedWebhookIds`).
+ *    - Descuento atómico de stock al aprobarse el pago y restauración atómica al cancelar/rechazar (SEC-05).
+ *    - Actualización idempotente de métricas de cliente al aprobarse el pago (PAY-09).
+ *    - Persistencia Serverless con `await StoreManager.updateStoreAndSync` (PAY-02).
  */
 
 const crypto = require('crypto');
-const AuthGuard = require('./auth-guard');
 const StoreManager = require('./store-manager');
 const FirebaseDb = require('./firebase-db');
+const StoreCrypto = require('./tenants/store-crypto');
+const { buildOrderStockDeltas } = require('./services/order-builder');
+const { verifyMercadoPagoWebhookSignature } = require('./services/mp-webhook-signature');
 
-const MP_OAUTH_AUTH_BASE = process.env.MP_OAUTH_AUTH_URL || 'https://auth.mercadopago.com/authorization';
+const MP_OAUTH_AUTH_BASE =
+  process.env.MP_OAUTH_AUTH_URL ||
+  process.env.MP_OAUTH_AUTH_BASE ||
+  'https://auth.mercadopago.com.ar/authorization';
 const MP_API_BASE = 'https://api.mercadopago.com';
+const DEFAULT_PROD_OAUTH_REDIRECT_URI = 'https://admin.capfit.store/api/mp/oauth/callback';
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000; // 15 minutos
 
 function getSigningSecret() {
-  return (
-    process.env.MP_TOKEN_ENCRYPTION_KEY ||
-    process.env.SESSION_SECRET ||
-    process.env.ADMIN_PASSWORD ||
-    'capfit_serverless_default_hmac_secret_2026_v1'
-  ).trim();
+  return StoreCrypto.getSessionHmacSecret();
 }
 
 function getRequestBaseUrl(req) {
@@ -43,9 +47,19 @@ function getRequestBaseUrl(req) {
   return `${proto}://${host}`;
 }
 
+/**
+ * Resuelve la `redirect_uri` OAuth (PAY-07):
+ * 1. Usa `MP_REDIRECT_URI` si está configurada explícitamente.
+ * 2. En producción (`VERCEL`/`NODE_ENV=production`), fija `https://admin.capfit.store/api/mp/oauth/callback`
+ *    para evitar rechazos de Mercado Pago por mismatch desde subdominios o previews.
+ * 3. En desarrollo local, usa el host de la petición local.
+ */
 function getOAuthRedirectUri(req) {
   if (process.env.MP_REDIRECT_URI && process.env.MP_REDIRECT_URI.trim()) {
     return process.env.MP_REDIRECT_URI.trim();
+  }
+  if (StoreCrypto.isProductionRuntime()) {
+    return DEFAULT_PROD_OAUTH_REDIRECT_URI;
   }
   return `${getRequestBaseUrl(req)}/api/mp/oauth/callback`;
 }
@@ -98,11 +112,11 @@ function verifyOAuthState(stateToken) {
     if (decoded.purpose !== 'mp_oauth_store_connect' || !decoded.storeId) {
       return { valid: false, error: 'Propósito de state OAuth inválido.' };
     }
-    if (typeof decoded.exp === 'number' && Date.now() > decoded.exp) {
+    if (typeof decoded.exp !== 'number' || Date.now() > decoded.exp) {
       return { valid: false, error: 'La solicitud de autorización OAuth expiró. Intentá conectar nuevamente.' };
     }
     return { valid: true, storeId: decoded.storeId, payload: decoded };
-  } catch (err) {
+  } catch (_) {
     return { valid: false, error: 'No se pudo decodificar el state OAuth.' };
   }
 }
@@ -132,7 +146,7 @@ function generateOAuthAuthorizeUrl({ storeId, req }) {
       storeId: store.id,
       state,
       redirectUri,
-      error: 'Falta configurar MP_CLIENT_ID y MP_CLIENT_SECRET de la aplicación OAuth en las variables de entorno del servidor. Podés vincular tu cuenta inmediatamente usando un Access Token en la opción "Vincular Token de Prueba / Directo".'
+      error: 'Falta configurar MP_CLIENT_ID y MP_CLIENT_SECRET de la aplicación OAuth en las variables de entorno del servidor.'
     };
   }
 
@@ -155,7 +169,7 @@ function generateOAuthAuthorizeUrl({ storeId, req }) {
 }
 
 /**
- * Obtiene información básica del usuario vendedor en Mercado Pago (/users/me)
+ * Obtiene y valida el perfil del vendedor en Mercado Pago (/users/me)
  */
 async function fetchMercadoPagoSellerProfile(accessToken, fetchImpl = global.fetch) {
   if (!accessToken || typeof fetchImpl !== 'function') return null;
@@ -169,8 +183,9 @@ async function fetchMercadoPagoSellerProfile(accessToken, fetchImpl = global.fet
     });
     if (!res || !res.ok) return null;
     const data = await res.json();
+    if (!data || !data.id) return null;
     return {
-      mpUserId: data.id ? String(data.id) : null,
+      mpUserId: String(data.id),
       email: data.email || null,
       nickname: data.nickname || null,
       firstName: data.first_name || null,
@@ -200,7 +215,7 @@ async function exchangeOAuthCodeForStore({ code, state, req, fetchImpl = global.
   }
 
   const storeId = stateCheck.storeId;
-  const store = StoreManager.getStoreById(storeId);
+  const store = StoreManager.getStoreById(storeId) || await StoreManager.getStorePublic(storeId);
   if (!store) {
     const err = new Error(`La tienda "${storeId}" no existe.`);
     err.status = 404;
@@ -262,7 +277,7 @@ async function exchangeOAuthCodeForStore({ code, state, req, fetchImpl = global.
     mpConnectedAt: nowIso
   });
 
-  const updatedStore = StoreManager.updateStore(store.id, {
+  const updatedStore = await StoreManager.updateStoreAndSync(store.id, {
     mpConnected: true,
     mpConnectionMode: 'oauth',
     mpAccountLabel: accountLabel,
@@ -285,7 +300,8 @@ async function exchangeOAuthCodeForStore({ code, state, req, fetchImpl = global.
 }
 
 /**
- * Vincula credenciales manuales / de prueba (TEST-... o APP_USR-...) exclusivamente a una tienda
+ * Vincula un Access Token manual oficial (`APP_USR-...` o `TEST-...` emitido por MP) a una tienda.
+ * PAY-04: Valida SIEMPRE el token contra `/users/me` antes de persistir; rechaza tokens falsos o revocados.
  */
 async function connectManualTokenForStore({ storeId, accessToken, publicKey = null, accountLabel = null, fetchImpl = global.fetch }) {
   const cleanStoreId = String(storeId || '').trim();
@@ -297,28 +313,43 @@ async function connectManualTokenForStore({ storeId, accessToken, publicKey = nu
     throw err;
   }
 
-  const store = StoreManager.getStoreById(cleanStoreId);
+  const store = StoreManager.getStoreById(cleanStoreId) || await StoreManager.getStorePublic(cleanStoreId);
   if (!store) {
     const err = new Error(`La tienda "${cleanStoreId}" no existe.`);
     err.status = 404;
     throw err;
   }
 
+  if (cleanToken.toUpperCase().startsWith('TEST-SANDBOX-')) {
+    const err = new Error('Los tokens ficticios TEST-SANDBOX están deshabilitados. Utilizá credenciales reales o de prueba oficiales de Mercado Pago.');
+    err.status = 400;
+    err.code = 'FAKE_SANDBOX_DISABLED';
+    throw err;
+  }
+
   if (!cleanToken || cleanToken.length < 16 || (!cleanToken.startsWith('APP_USR-') && !cleanToken.startsWith('TEST-'))) {
-    const err = new Error('El Access Token de Mercado Pago debe comenzar con "APP_USR-" (Producción/Credenciales de prueba) o "TEST-" y tener un formato válido.');
+    const err = new Error('El Access Token de Mercado Pago debe comenzar con "APP_USR-" o "TEST-" y tener un formato válido.');
     err.status = 400;
     throw err;
   }
 
   const profile = await fetchMercadoPagoSellerProfile(cleanToken, fetchImpl);
+  if (!profile || !profile.mpUserId) {
+    const err = new Error('Mercado Pago rechazó el Access Token al verificar /users/me. Revisá que la credencial sea oficial, válida y no esté revocada.');
+    err.status = 400;
+    err.code = 'MP_INVALID_ACCESS_TOKEN';
+    throw err;
+  }
+
   const isTestToken = cleanToken.startsWith('TEST-');
   const nowIso = new Date().toISOString();
 
-  const resolvedUserId = (profile && profile.mpUserId) || (isTestToken ? `sandbox_${store.id}` : `mp_${store.id}`);
+  const resolvedUserId = profile.mpUserId;
   const resolvedLabel =
     (accountLabel && String(accountLabel).trim()) ||
-    (profile && (profile.email || profile.nickname)) ||
-    (isTestToken ? `Sandbox Test (${store.subdomain})` : `Cuenta MP (${store.subdomain})`);
+    profile.email ||
+    profile.nickname ||
+    `Cuenta MP #${resolvedUserId}`;
 
   await StoreManager.saveStorePaymentCredentials(store.id, {
     mpConnected: true,
@@ -333,7 +364,7 @@ async function connectManualTokenForStore({ storeId, accessToken, publicKey = nu
     mpConnectedAt: nowIso
   });
 
-  const updatedStore = StoreManager.updateStore(store.id, {
+  const updatedStore = await StoreManager.updateStoreAndSync(store.id, {
     mpConnected: true,
     mpConnectionMode: 'manual',
     mpAccountLabel: resolvedLabel,
@@ -359,7 +390,7 @@ async function connectManualTokenForStore({ storeId, accessToken, publicKey = nu
  */
 async function disconnectStoreMercadoPago(storeId) {
   const cleanStoreId = String(storeId || '').trim();
-  const store = StoreManager.getStoreById(cleanStoreId);
+  const store = StoreManager.getStoreById(cleanStoreId) || await StoreManager.getStorePublic(cleanStoreId);
   if (!store) {
     const err = new Error(`La tienda "${cleanStoreId}" no existe.`);
     err.status = 404;
@@ -367,7 +398,7 @@ async function disconnectStoreMercadoPago(storeId) {
   }
 
   await StoreManager.clearStorePaymentCredentials(store.id);
-  const updatedStore = StoreManager.updateStore(store.id, {
+  const updatedStore = await StoreManager.updateStoreAndSync(store.id, {
     mpConnected: false,
     mpConnectionMode: null,
     mpAccountLabel: null,
@@ -399,9 +430,8 @@ async function getStoreConnectionStatus(storeId) {
   const creds = await StoreManager.getStorePaymentCredentials(store.id);
   const isConnected = Boolean(creds && creds.accessToken);
 
-  // Sincronizar bandera pública en memoria si difiere
   if (Boolean(store.mpConnected) !== isConnected) {
-    StoreManager.updateStore(store.id, {
+    await StoreManager.updateStoreAndSync(store.id, {
       mpConnected: isConnected,
       mpAccountLabel: isConnected ? (creds.mpAccountLabel || store.mpAccountLabel || `Cuenta MP (${store.subdomain})`) : null,
       mpConnectionMode: isConnected ? (creds.mpConnectionMode || 'oauth') : null,
@@ -436,7 +466,7 @@ async function getStoreConnectionStatus(storeId) {
 }
 
 /**
- * Recupera las credenciales de Mercado Pago de una tienda y renueva el token OAuth automáticamente si está vencido o próximo a vencer (<24h)
+ * Recupera las credenciales de Mercado Pago de una tienda y renueva el token OAuth automáticamente si vence en <24h
  */
 async function ensureFreshStoreAccessToken(storeId, { fetchImpl = global.fetch, forceRefresh = false } = {}) {
   const cleanStoreId = String(storeId || '').trim();
@@ -501,7 +531,7 @@ async function ensureFreshStoreAccessToken(storeId, { fetchImpl = global.fetch, 
 }
 
 /**
- * Construye y crea la preferencia de Mercado Pago Checkout Pro usando EXCLUSIVAMENTE las credenciales del vendedor de la tienda.
+ * Construye y crea la preferencia de Mercado Pago Checkout Pro usando EXCLUSIVAMENTE las credenciales del vendedor.
  * Garantiza 0% de comisión de plataforma (omite `application_fee` y `marketplace_fee`).
  */
 async function createStoreCheckoutPreference({ storeObj, order, req, fetchImpl = global.fetch }) {
@@ -564,9 +594,7 @@ async function createStoreCheckoutPreference({ storeObj, order, req, fetchImpl =
       mode: 'not_specified'
     },
     back_urls: backUrls,
-    auto_return: 'approved',
     external_reference: externalReference,
-    notification_url: notificationUrl,
     statement_descriptor: String(storeObj.name || 'CAPFIT').replace(/[^a-zA-Z0-9 ]/g, '').trim().slice(0, 22) || 'TIENDA',
     metadata: {
       store_id: storeObj.id,
@@ -576,7 +604,13 @@ async function createStoreCheckoutPreference({ storeObj, order, req, fetchImpl =
     }
   };
 
-  // Llamada a la API oficial de Mercado Pago usando el Access Token de la tienda vendedora
+  // PAY-08: Mercado Pago Checkout Pro rechaza auto_return/notification_url apuntando a localhost HTTP
+  const isLocalBaseUrl = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(baseUrl);
+  if (!isLocalBaseUrl) {
+    preferencePayload.auto_return = 'approved';
+    preferencePayload.notification_url = notificationUrl;
+  }
+
   let prefData = null;
   let mpApiError = null;
 
@@ -603,30 +637,15 @@ async function createStoreCheckoutPreference({ storeObj, order, req, fetchImpl =
     }
   }
 
-  // Soporte de sandbox controlado cuando se usa un token de prueba TEST- en entornos de testeo sin salida a MP
-  if (!prefData && String(creds.accessToken).startsWith('TEST-')) {
-    const sandboxPrefId = `sandbox_pref_${storeObj.id}_${Date.now()}`;
-    const simulatedCheckoutUrl = `${baseUrl}/?mp_sandbox_checkout=1&store=${encodeURIComponent(storeObj.id)}&order_id=${encodeURIComponent(order.id)}&pref_id=${encodeURIComponent(sandboxPrefId)}`;
-    prefData = {
-      id: sandboxPrefId,
-      init_point: simulatedCheckoutUrl,
-      sandbox_init_point: simulatedCheckoutUrl,
-      external_reference: externalReference,
-      sandbox_simulated: true
-    };
-  }
-
   if (!prefData || !prefData.id) {
     const err = new Error(`Error al generar preferencia en Mercado Pago para "${storeObj.name}": ${mpApiError || 'Credenciales rechazadas por Mercado Pago'}`);
     err.status = 502;
-    err.code = 'MP_PREFERENCE_CREATION_FAILED';
     throw err;
   }
 
-  // Actualizar la orden en Firestore con el ID de preferencia y la referencia externa
   order.mpPreferenceId = prefData.id;
   order.externalReference = externalReference;
-  order.mpSellerUserId = creds.mpUserId || null;
+  order.mpInitPoint = creds.mpLiveMode ? (prefData.init_point || prefData.sandbox_init_point) : (prefData.sandbox_init_point || prefData.init_point);
   await StoreManager.saveSingleStoreOrder(storeObj.id, order);
 
   return {
@@ -637,20 +656,19 @@ async function createStoreCheckoutPreference({ storeObj, order, req, fetchImpl =
     externalReference,
     initPoint: prefData.init_point || prefData.sandbox_init_point,
     sandboxInitPoint: prefData.sandbox_init_point || prefData.init_point,
-    isLiveMode: Boolean(creds.mpLiveMode),
-    preferencePayload // expuesto internamente para auditoría/tests de que no existe application_fee
+    isLiveMode: Boolean(creds.mpLiveMode)
   };
 }
 
 /**
- * Mapea el status oficial de Mercado Pago al estado de pago e interno de CapFit
+ * Mapea estados oficiales de Mercado Pago al modelo de órdenes de CapFit
  */
 function mapMercadoPagoStatus(mpStatus) {
   const s = String(mpStatus || '').toLowerCase().trim();
   if (s === 'approved') {
     return { paymentStatus: 'Aprobado', status: 'paid', shouldRestoreStock: false };
   }
-  if (s === 'pending' || s === 'in_process' || s === 'authorized') {
+  if (s === 'pending' || s === 'in_process' || s === 'authorized' || s === 'in_mediation') {
     return { paymentStatus: 'Pendiente', status: 'pending', shouldRestoreStock: false };
   }
   if (s === 'rejected') {
@@ -682,19 +700,62 @@ function parseExternalReference(externalRef) {
 }
 
 /**
- * Procesa de forma segura e idempotente una notificación de pago de Mercado Pago (Webhook o retorno de Checkout Pro)
+ * Actualiza las estadísticas de compra del cliente una única vez cuando el pago pasa a Aprobado (PAY-09).
+ */
+async function incrementCustomerStatsOnApproval(storeId, order) {
+  if (!order || !order.userId || order.customerStatsCounted) return false;
+  try {
+    const CustomerService = require('./customer-service');
+    if (!CustomerService) return false;
+    const rel = await CustomerService.getStoreCustomer(storeId, order.userId);
+    const stats = (rel && rel.stats) ? { ...rel.stats } : { totalOrders: 0, totalSpent: 0, tryOnsCount: 0 };
+    stats.totalOrders = (stats.totalOrders || 0) + 1;
+    stats.totalSpent = (stats.totalSpent || 0) + (Number(order.total || order.totalAmount) || 0);
+    stats.lastOrderAt = new Date().toISOString();
+    await CustomerService.saveStoreCustomer(storeId, order.userId, { stats });
+    order.customerStatsCounted = true;
+    return true;
+  } catch (err) {
+    console.warn(`[MercadoPagoStorePayments] Aviso actualizando stats de cliente en orden ${order.id}:`, err.message);
+    return false;
+  }
+}
+
+/**
+ * Procesa de forma segura e idempotente una notificación de pago de Mercado Pago (Webhook o retorno de Checkout Pro).
+ * - Si `source === 'webhook'`, valida firma HMAC-SHA256 + ventana temporal `ts` (SEC-02).
+ * - Consulta SIEMPRE la API real `/v1/payments/{id}` con el token del vendedor (cero simuladores falsos).
+ * - Valida moneda `ARS` e importe total (subtotal + envío) (PAY-06).
+ * - Descuenta stock atómicamente recién al aprobarse el pago y lo restaura al cancelarse/rechazarse (SEC-05).
  */
 async function processStorePaymentNotification({
   storeId,
   paymentId,
   externalReferenceHint = null,
-  sandboxStatusOverride = null,
+  headers = null,
+  source = 'webhook',
+  webhookSecret = process.env.MERCADO_PAGO_WEBHOOK_SECRET || '',
   fetchImpl = global.fetch
 }) {
   if (!paymentId) {
     const err = new Error('paymentId es requerido para verificar el pago.');
     err.status = 400;
     throw err;
+  }
+
+  // 0. Verificación criptográfica HMAC-SHA256 + anti-replay para llamadas de webhook (SEC-02)
+  if (source === 'webhook') {
+    const sigCheck = verifyMercadoPagoWebhookSignature({
+      headers: headers || {},
+      dataId: String(paymentId),
+      secret: webhookSecret
+    });
+    if (!sigCheck.valid) {
+      const err = new Error(sigCheck.error || 'Firma de webhook de Mercado Pago inválida.');
+      err.status = sigCheck.status || 401;
+      err.code = sigCheck.code || 'WEBHOOK_SIGNATURE_INVALID';
+      throw err;
+    }
   }
 
   let resolvedStoreId = storeId ? String(storeId).trim() : null;
@@ -717,42 +778,35 @@ async function processStorePaymentNotification({
     throw err;
   }
 
+  // 1. Consultar SIEMPRE el pago real en la API oficial de Mercado Pago con el Access Token de esa tienda
   let mpPayment = null;
-
-  // 1. Consultar el pago real en la API de Mercado Pago con el Access Token de esa tienda
-  if (typeof fetchImpl === 'function' && !sandboxStatusOverride) {
-    try {
-      const payRes = await fetchImpl(`${MP_API_BASE}/v1/payments/${encodeURIComponent(String(paymentId))}`, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${creds.accessToken}`,
-          'Content-Type': 'application/json'
-        }
-      });
-      if (payRes && payRes.ok) {
-        mpPayment = await payRes.json();
-      } else if (payRes) {
-        const errBody = await payRes.json().catch(() => ({}));
-        const err = new Error(errBody.message || `Mercado Pago devolvió HTTP ${payRes.status} al consultar el pago ${paymentId}`);
-        err.status = payRes.status === 404 ? 404 : 502;
-        throw err;
-      }
-    } catch (fetchErr) {
-      if (fetchErr.status) throw fetchErr;
-      const err = new Error(`Error consultando pago en Mercado Pago: ${fetchErr.message}`);
-      err.status = 502;
-      throw err;
-    }
+  if (typeof fetchImpl !== 'function') {
+    const err = new Error('Cliente HTTP no disponible para verificar el pago en Mercado Pago.');
+    err.status = 500;
+    throw err;
   }
 
-  // Permitir confirmación de pruebas en modo Sandbox (`TEST-...`) cuando se usa el flujo de retorno controlado
-  if (!mpPayment && sandboxStatusOverride && String(creds.accessToken).startsWith('TEST-')) {
-    mpPayment = {
-      id: String(paymentId),
-      status: sandboxStatusOverride,
-      external_reference: externalReferenceHint,
-      payment_type_id: 'account_money'
-    };
+  try {
+    const payRes = await fetchImpl(`${MP_API_BASE}/v1/payments/${encodeURIComponent(String(paymentId))}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${creds.accessToken}`,
+        'Content-Type': 'application/json'
+      }
+    });
+    if (payRes && payRes.ok) {
+      mpPayment = await payRes.json();
+    } else if (payRes) {
+      const errBody = await payRes.json().catch(() => ({}));
+      const err = new Error(errBody.message || `Mercado Pago devolvió HTTP ${payRes.status} al consultar el pago ${paymentId}`);
+      err.status = payRes.status === 404 ? 404 : 502;
+      throw err;
+    }
+  } catch (fetchErr) {
+    if (fetchErr.status) throw fetchErr;
+    const err = new Error(`Error consultando pago en Mercado Pago: ${fetchErr.message}`);
+    err.status = 502;
+    throw err;
   }
 
   if (!mpPayment || !mpPayment.status) {
@@ -761,17 +815,25 @@ async function processStorePaymentNotification({
     throw err;
   }
 
-  const extRef = mpPayment.external_reference || externalReferenceHint;
+  // 2. Confiamos exclusivamente en `mpPayment.external_reference` devuelto por Mercado Pago (jamás en payload externo)
+  const extRef = mpPayment.external_reference;
   const parsedRef = parseExternalReference(extRef);
   if (!parsedRef) {
-    const err = new Error(`El pago ${paymentId} no contiene una external_reference válida de CapFit.`);
+    const err = new Error(`El pago ${paymentId} no contiene una external_reference oficial válida de CapFit.`);
     err.status = 400;
     throw err;
   }
 
-  // Verificar aislamiento multi-tenant: el pago debe pertenecer a la tienda esperada
+  // 3. Verificar aislamiento multi-tenant: el pago debe pertenecer a la tienda esperada
   if (String(parsedRef.storeId).toLowerCase() !== String(resolvedStoreId).toLowerCase()) {
     const err = new Error(`Aislamiento violado: el pago pertenece a la tienda "${parsedRef.storeId}", no a "${resolvedStoreId}".`);
+    err.status = 403;
+    throw err;
+  }
+
+  // Si viene desde verify-order con un orderId específico en externalReferenceHint, confirmar que coincida
+  if (externalReferenceHint && String(externalReferenceHint).trim() !== String(extRef).trim()) {
+    const err = new Error('El paymentId informado no corresponde a la orden consultada.');
     err.status = 403;
     throw err;
   }
@@ -787,24 +849,46 @@ async function processStorePaymentNotification({
     throw err;
   }
 
-  // Validar que el importe cobrado coincida con el total calculado por el servidor
-  if (mpPayment.transaction_amount !== undefined && mpPayment.transaction_amount !== null) {
-    const paidAmount = Number(mpPayment.transaction_amount);
-    const expectedTotal = Number(order.total || order.totalAmount || 0);
-    // El pago puede incluir o no el costo de envío dentro de transaction_amount según configuración
-    const expectedSubtotal = Number(order.subtotal || expectedTotal);
-    if (paidAmount + 1 < expectedSubtotal) {
-      const err = new Error(`Importe pagado ($${paidAmount}) inferior al monto de la orden ($${expectedTotal}).`);
-      err.status = 400;
-      throw err;
-    }
+  // 4. Validar moneda ARS e importe total (subtotal + envío) contra la orden calculada por el servidor (PAY-06)
+  if (mpPayment.currency_id && String(mpPayment.currency_id).toUpperCase() !== 'ARS') {
+    const err = new Error(`Moneda inválida en el pago (${mpPayment.currency_id}); se esperaba ARS.`);
+    err.status = 400;
+    err.code = 'INVALID_CURRENCY';
+    throw err;
   }
 
+  const expectedTotal = Number(order.total || order.totalAmount || 0);
+  if (mpPayment.transaction_amount === undefined || mpPayment.transaction_amount === null || !Number.isFinite(Number(mpPayment.transaction_amount))) {
+    const err = new Error(`El pago ${paymentId} no informa transaction_amount válido.`);
+    err.status = 400;
+    err.code = 'INVALID_PAYMENT_AMOUNT';
+    throw err;
+  }
+
+  const txAmount = Number(mpPayment.transaction_amount);
+  const shippingAmount = Number(mpPayment.shipping_amount || 0);
+  const totalPaidDetail =
+    mpPayment.transaction_details && mpPayment.transaction_details.total_paid_amount !== undefined
+      ? Number(mpPayment.transaction_details.total_paid_amount)
+      : null;
+
+  const effectivePaidAmount =
+    Number.isFinite(totalPaidDetail) && totalPaidDetail > 0
+      ? totalPaidDetail
+      : (txAmount + (shippingAmount > 0 && txAmount + 1 < expectedTotal ? shippingAmount : 0));
+
+  if (effectivePaidAmount + 1 < expectedTotal) {
+    const err = new Error(`Importe pagado ($${effectivePaidAmount}) inferior al total oficial de la orden ($${expectedTotal}).`);
+    err.status = 400;
+    err.code = 'PAYMENT_AMOUNT_MISMATCH';
+    throw err;
+  }
+
+  // 5. Idempotencia distribuida (Firestore webhook_events + processedWebhookIds de la orden)
   const mapped = mapMercadoPagoStatus(mpPayment.status);
-  const eventId = `mp_pay_${paymentId}_${String(mpPayment.status).toLowerCase()}`;
+  const eventId = `mp_pay_${resolvedStoreId}_${paymentId}_${String(mpPayment.status).toLowerCase()}`;
   const processedList = Array.isArray(order.processedWebhookIds) ? [...order.processedWebhookIds] : [];
 
-  // Idempotencia: si esta transición exacta ya fue aplicada, retornar sin duplicar efectos
   if (processedList.includes(eventId)) {
     return {
       ok: true,
@@ -819,55 +903,104 @@ async function processStorePaymentNotification({
     };
   }
 
-  const previousPaymentStatus = order.paymentStatus;
-  processedList.push(eventId);
+  const claim = await FirebaseDb.claimWebhookEvent(eventId, {
+    type: 'store_payment',
+    storeId: resolvedStoreId,
+    orderId: order.id,
+    paymentId: String(paymentId),
+    mpStatus: mpPayment.status
+  });
 
-  order.paymentStatus = mapped.paymentStatus;
-  order.status = mapped.status;
-  order.mpPaymentId = String(paymentId);
-  order.mpStatusDetail = mpPayment.status_detail || null;
-  order.processedWebhookIds = processedList;
-  order.updatedAt = new Date().toISOString();
-
-  if (mapped.paymentStatus === 'Aprobado' && !order.paidAt) {
-    order.paidAt = new Date().toISOString();
+  if (claim && claim.duplicate) {
+    const freshOrder = await StoreManager.getSingleStoreOrder(resolvedStoreId, order.id) || order;
+    return {
+      ok: true,
+      idempotent: true,
+      alreadyProcessed: true,
+      storeId: resolvedStoreId,
+      orderId: freshOrder.id,
+      paymentId: String(paymentId),
+      mpStatus: mpPayment.status,
+      paymentStatus: freshOrder.paymentStatus,
+      order: freshOrder
+    };
   }
 
-  // Si la orden pasa a Rechazado o Cancelado y tenía stock reservado, restaurar el stock una única vez
-  if (mapped.shouldRestoreStock && !order.stockRestored && previousPaymentStatus !== 'Rechazado' && previousPaymentStatus !== 'Cancelado') {
-    try {
-      const products = await StoreManager.fetchStoreProductsFromDb(resolvedStoreId);
-      if (Array.isArray(order.items) && Array.isArray(products)) {
-        for (const item of order.items) {
-          const prod = products.find((p) => String(p.id) === String(item.id));
-          if (prod && prod.stock !== undefined) {
-            prod.stock = Number(prod.stock) + Math.max(1, parseInt(item.quantity, 10) || 1);
-          }
+  try {
+    const previousPaymentStatus = order.paymentStatus;
+    processedList.push(eventId);
+
+    order.paymentStatus = mapped.paymentStatus;
+    order.status = mapped.status;
+    order.mpPaymentId = String(paymentId);
+    order.mpStatusDetail = mpPayment.status_detail || null;
+    order.processedWebhookIds = processedList;
+    order.updatedAt = new Date().toISOString();
+
+    if (mapped.paymentStatus === 'Aprobado') {
+      if (!order.paidAt) order.paidAt = new Date().toISOString();
+
+      // SEC-05: Descuento atómico de stock recién al aprobarse el pago
+      if (!order.stockDeducted && Array.isArray(order.items) && order.items.length > 0) {
+        const deltas = buildOrderStockDeltas(order.items, -1);
+        const stockRes = await StoreManager.adjustStoreStockAtomic(resolvedStoreId, deltas, {
+          allowClampToZero: true
+        });
+        order.stockDeducted = true;
+        order.stockRestored = false;
+        if (stockRes && Array.isArray(stockRes.conflicts) && stockRes.conflicts.length > 0) {
+          order.stockConflict = true;
+          order.stockConflictDetails = stockRes.conflicts;
         }
-        StoreManager.writeStoreProducts(resolvedStoreId, products);
+      }
+
+      // PAY-09: Incrementar métricas de cliente una única vez al aprobarse el pago
+      await incrementCustomerStatsOnApproval(resolvedStoreId, order);
+    }
+
+    // Restaurar stock atómicamente solo si previamente había sido descontado (SEC-05)
+    if (
+      mapped.shouldRestoreStock &&
+      order.stockDeducted &&
+      !order.stockRestored &&
+      previousPaymentStatus !== 'Rechazado' &&
+      previousPaymentStatus !== 'Cancelado'
+    ) {
+      if (Array.isArray(order.items) && order.items.length > 0) {
+        const deltas = buildOrderStockDeltas(order.items, +1);
+        await StoreManager.adjustStoreStockAtomic(resolvedStoreId, deltas, { allowClampToZero: true });
       }
       order.stockRestored = true;
-    } catch (stockErr) {
-      console.warn(`[MercadoPagoStorePayments] Aviso restaurando stock en orden ${order.id}:`, stockErr.message);
     }
+
+    const savedOrder = await StoreManager.saveSingleStoreOrder(resolvedStoreId, order);
+    try {
+      const CustomerService = require('./customer-service');
+      if (CustomerService && typeof CustomerService.recordOrder === 'function') {
+        CustomerService.recordOrder(savedOrder);
+      }
+    } catch (_) {}
+
+    return {
+      ok: true,
+      idempotent: true,
+      alreadyProcessed: false,
+      storeId: resolvedStoreId,
+      orderId: savedOrder.id,
+      paymentId: String(paymentId),
+      mpStatus: mpPayment.status,
+      paymentStatus: savedOrder.paymentStatus,
+      order: savedOrder
+    };
+  } catch (processingErr) {
+    // Si falló antes de guardar, liberar el lock idempotente para permitir reintento de Mercado Pago
+    await FirebaseDb.releaseWebhookEvent(eventId).catch(() => {});
+    throw processingErr;
   }
-
-  const savedOrder = await StoreManager.saveSingleStoreOrder(resolvedStoreId, order);
-
-  return {
-    ok: true,
-    idempotent: true,
-    alreadyProcessed: false,
-    storeId: resolvedStoreId,
-    orderId: savedOrder.id,
-    paymentId: String(paymentId),
-    mpStatus: mpPayment.status,
-    paymentStatus: savedOrder.paymentStatus,
-    order: savedOrder
-  };
 }
 
 module.exports = {
+  getOAuthRedirectUri,
   signOAuthState,
   verifyOAuthState,
   generateOAuthAuthorizeUrl,

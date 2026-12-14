@@ -5,6 +5,7 @@
 const StoreManager = require('../store-manager');
 const AuthGuard = require('../auth-guard');
 const { readBody, sendJson } = require('../http/utils');
+const { getStoreShippingConfig } = require('../services/order-builder');
 
 async function handleStoreRoutes({ req, res, reqPath, qs, currentStore }) {
   // 0. GET /api/store/current (Información de la tienda activa y su cuota mensual de IA)
@@ -43,8 +44,13 @@ async function handleStoreRoutes({ req, res, reqPath, qs, currentStore }) {
       }
     }
 
+    if (resolvedCurrent && typeof StoreManager.reconcileStoreSubscriptionState === 'function') {
+      resolvedCurrent = await StoreManager.reconcileStoreSubscriptionState(resolvedCurrent);
+    }
+
     const quota = StoreManager.getAiQuotaStatus(resolvedCurrent.id);
     const subAccess = StoreManager.getStoreSubscriptionAccess(resolvedCurrent);
+    const shippingConfig = getStoreShippingConfig(resolvedCurrent.id);
     sendJson(res, 200, {
       ok: true,
       store: {
@@ -56,7 +62,8 @@ async function handleStoreRoutes({ req, res, reqPath, qs, currentStore }) {
         plan: resolvedCurrent.plan || 'Starter',
         brandColor: resolvedCurrent.brandColor || '#111111',
         mpConnected: Boolean(resolvedCurrent.mpConnected),
-        mpConnectionMode: resolvedCurrent.mpConnectionMode || null
+        mpConnectionMode: resolvedCurrent.mpConnectionMode || null,
+        shippingConfig
       },
       aiQuota: quota,
       subscriptionAccess: subAccess

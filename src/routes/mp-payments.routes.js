@@ -10,9 +10,64 @@ const AuthGuard = require('../auth-guard');
 const { readBody, corsHeaders, sendJson } = require('../http/utils');
 const {
   resolveAndValidateOrderStore,
-  buildValidatedOrder,
-  deductReservedStock
+  buildValidatedOrder
 } = require('../services/order-builder');
+
+const CHECKOUT_RATE_WINDOW_MS = 60 * 1000; // 1 minuto
+const CHECKOUT_RATE_MAX = 15;
+const checkoutRateBuckets = new Map();
+
+function checkCheckoutRateLimit(req, storeId) {
+  const fwd = (req.headers && req.headers['x-forwarded-for']) || '';
+  const ip = String(fwd).split(',')[0].trim() || (req.socket && req.socket.remoteAddress) || 'unknown';
+  const key = `${ip}::${storeId || 'principal'}`;
+  const now = Date.now();
+  const entry = checkoutRateBuckets.get(key) || [];
+  const recent = entry.filter(ts => now - ts < CHECKOUT_RATE_WINDOW_MS);
+  if (recent.length >= CHECKOUT_RATE_MAX) {
+    return false;
+  }
+  recent.push(now);
+  checkoutRateBuckets.set(key, recent);
+  if (checkoutRateBuckets.size > 2000) {
+    checkoutRateBuckets.clear();
+  }
+  return true;
+}
+
+function resetCheckoutRateLimitsForTests() {
+  checkoutRateBuckets.clear();
+}
+
+/**
+ * Resumen público de una orden sin datos personales (PII) del comprador (SEC-02).
+ * Impide filtrar nombre, email, teléfono, dirección o notas a llamadas no autenticadas.
+ */
+function toPublicOrderSummary(order) {
+  if (!order) return null;
+  return {
+    id: order.id,
+    storeId: order.storeId,
+    paymentStatus: order.paymentStatus || 'Pendiente',
+    status: order.status || 'pending',
+    subtotal: Number(order.subtotal) || 0,
+    shipping: Number(order.shipping) || 0,
+    total: Number(order.total || order.totalAmount) || 0,
+    currency: order.currency || 'ARS',
+    items: Array.isArray(order.items)
+      ? order.items.map(it => ({
+          id: it.id,
+          nombre: it.nombre,
+          color: it.color,
+          quantity: it.quantity,
+          precio: it.precio,
+          imgPreview: it.imgPreview
+        }))
+      : [],
+    createdAt: order.createdAt || order.date || null,
+    paidAt: order.paidAt || null
+  };
+}
 
 async function handleMpPaymentRoutes({
   req,
@@ -96,7 +151,7 @@ async function handleMpPaymentRoutes({
     return true;
   }
 
-  // 10.4 POST /api/mp/credentials/manual (Vincular Access Token manual / de prueba a la tienda — Protegido)
+  // 10.4 POST /api/mp/credentials/manual (Vincular Access Token oficial validado contra /users/me — Protegido)
   if (reqPath === '/api/mp/credentials/manual' && req.method === 'POST') {
     try {
       const auth = await AuthGuard.authenticateRequest(req);
@@ -124,7 +179,7 @@ async function handleMpPaymentRoutes({
         message: `Cuenta de Mercado Pago vinculada con éxito a "${targetStoreId}".`
       });
     } catch (e) {
-      sendJson(res, e.status || 400, { ok: false, error: e.message });
+      sendJson(res, e.status || 400, { ok: false, code: e.code || undefined, error: e.message });
     }
     return true;
   }
@@ -212,7 +267,17 @@ async function handleMpPaymentRoutes({
 
       const { storeObj } = storeCheck;
 
-      // 3. Verificar cuenta Mercado Pago conectada ANTES de crear orden o descontar stock
+      // 2.5 Rate-limiting por IP y tienda (SEC-05)
+      if (!checkCheckoutRateLimit(req, storeObj.id)) {
+        sendJson(res, 429, {
+          ok: false,
+          code: 'RATE_LIMIT_EXCEEDED',
+          error: 'Demasiados intentos de pago en poco tiempo. Esperá un momento e intentá nuevamente.'
+        });
+        return true;
+      }
+
+      // 3. Verificar cuenta Mercado Pago conectada ANTES de crear orden
       const sellerCreds = await MercadoPagoStorePayments.ensureFreshStoreAccessToken(storeObj.id);
       if (!sellerCreds || !sellerCreds.accessToken) {
         sendJson(res, 409, {
@@ -223,7 +288,7 @@ async function handleMpPaymentRoutes({
         return true;
       }
 
-      // 4. Validar productos, stock y precios reales desde el servidor (Firestore)
+      // 4. Validar productos, stock disponible y precios reales desde el servidor (Firestore)
       const built = await buildValidatedOrder({
         req,
         storeObj,
@@ -238,17 +303,15 @@ async function handleMpPaymentRoutes({
         return true;
       }
 
-      const { newOrder, products, sanitizedItems } = built;
+      const { newOrder } = built;
 
-      // 5. Generar la preferencia en Mercado Pago con el Access Token de la tienda vendedora (0% comisión CapFit)
+      // 5. Generar preferencia en Mercado Pago con el Access Token de la tienda vendedora (0% comisión CapFit)
+      // Nota SEC-05: El stock NO se descuenta aquí; se descuenta atómicamente cuando MP aprueba el pago.
       const prefResult = await MercadoPagoStorePayments.createStoreCheckoutPreference({
         storeObj,
         order: newOrder,
         req
       });
-
-      // 6. Descontar stock reservado del catálogo de la tienda
-      deductReservedStock(storeObj.id, products, sanitizedItems);
 
       if (CustomerService && typeof CustomerService.recordOrder === 'function') {
         CustomerService.recordOrder(newOrder);
@@ -258,7 +321,7 @@ async function handleMpPaymentRoutes({
         ok: true,
         storeId: storeObj.id,
         storeName: storeObj.name,
-        order: newOrder,
+        order: toPublicOrderSummary(newOrder),
         preferenceId: prefResult.preferenceId,
         externalReference: prefResult.externalReference,
         initPoint: prefResult.initPoint,
@@ -271,7 +334,7 @@ async function handleMpPaymentRoutes({
     return true;
   }
 
-  // 10.8 POST & GET /api/webhooks/mercadopago (Notificaciones Webhook multi-tenant de Mercado Pago para órdenes de tiendas)
+  // 10.8 POST & GET /api/webhooks/mercadopago (Notificaciones Webhook multi-tenant de Mercado Pago)
   if (reqPath === '/api/webhooks/mercadopago' && (req.method === 'POST' || req.method === 'GET')) {
     try {
       let body = {};
@@ -283,9 +346,12 @@ async function handleMpPaymentRoutes({
       }
 
       const topic = String(body.type || body.topic || qs.type || qs.topic || '').toLowerCase();
-      if (topic.includes('preapproval') || (!qs.storeId && !qs.store && !body.storeId && !(body.external_reference && String(body.external_reference).startsWith('ord_')) && !(qs.external_reference && String(qs.external_reference).startsWith('ord_')) && isMainPlatformHost)) {
+      const extRef = String(body.external_reference || qs.external_reference || '');
+
+      // PAY-08: Enrutamiento explícito por topic/prefijo — solo suscripciones van a MercadoPagoSubscriptions
+      if (topic.includes('preapproval') || topic.includes('subscription') || extRef.startsWith('sub_')) {
         const subResult = await MercadoPagoSubscriptions.processWebhook(body, req.headers, qs);
-        sendJson(res, 200, subResult);
+        sendJson(res, subResult && subResult.status ? subResult.status : 200, subResult);
         return true;
       }
 
@@ -297,9 +363,17 @@ async function handleMpPaymentRoutes({
         qs.payment_id ||
         null;
 
-      const storeId = qs.storeId || qs.store || body.storeId || (body.metadata && body.metadata.store_id) || (!isMainPlatformHost ? currentStore.id : null);
-      const externalRefHint = body.external_reference || qs.external_reference || null;
-      const sandboxStatusOverride = body.simulated_status || body.sandbox_status || qs.simulated_status || null;
+      let storeId =
+        qs.storeId ||
+        qs.store ||
+        body.storeId ||
+        (body.metadata && body.metadata.store_id) ||
+        (!isMainPlatformHost ? currentStore.id : null);
+
+      if (!storeId && extRef.startsWith('ord_')) {
+        const parsed = MercadoPagoStorePayments.parseExternalReference(extRef);
+        if (parsed) storeId = parsed.storeId;
+      }
 
       // Si es otro tipo de evento informativo de MP (ej. merchant_order sin paymentId), acusar recibo 200
       if (!paymentId) {
@@ -310,18 +384,22 @@ async function handleMpPaymentRoutes({
       const webhookResult = await MercadoPagoStorePayments.processStorePaymentNotification({
         storeId,
         paymentId,
-        externalReferenceHint: externalRefHint,
-        sandboxStatusOverride
+        externalReferenceHint: extRef || null,
+        headers: req.headers,
+        source: 'webhook'
       });
 
-      sendJson(res, 200, webhookResult);
+      sendJson(res, 200, {
+        ...webhookResult,
+        order: toPublicOrderSummary(webhookResult.order)
+      });
     } catch (e) {
-      sendJson(res, e.status || 400, { ok: false, error: e.message });
+      sendJson(res, e.status || 400, { ok: false, code: e.code || undefined, error: e.message });
     }
     return true;
   }
 
-  // 10.9 GET & POST /api/payments/mp/verify-order (Verificación de estado de orden al volver de Checkout Pro)
+  // 10.9 GET & POST /api/payments/mp/verify-order (Verificación de estado de orden al volver de Checkout Pro — SIN PII)
   if (reqPath === '/api/payments/mp/verify-order' && (req.method === 'GET' || req.method === 'POST')) {
     try {
       let body = {};
@@ -335,7 +413,6 @@ async function handleMpPaymentRoutes({
       const targetStoreId = body.storeId || qs.store || qs.storeId || currentStore.id;
       const orderId = body.orderId || qs.order_id || qs.orderId || '';
       const paymentId = body.paymentId || qs.payment_id || qs.collection_id || null;
-      const sandboxStatus = body.sandboxStatus || qs.sandbox_status || null;
 
       if (!orderId) {
         sendJson(res, 400, { ok: false, error: 'Se requiere orderId para verificar la orden.' });
@@ -348,9 +425,12 @@ async function handleMpPaymentRoutes({
             storeId: targetStoreId,
             paymentId,
             externalReferenceHint: `ord_${targetStoreId}_${orderId}`,
-            sandboxStatusOverride: sandboxStatus
+            source: 'verify_return'
           });
-          sendJson(res, 200, verified);
+          sendJson(res, 200, {
+            ...verified,
+            order: toPublicOrderSummary(verified.order)
+          });
           return true;
         } catch (verifyErr) {
           console.warn('[verify-order] Aviso verificando paymentId:', verifyErr.message);
@@ -369,7 +449,7 @@ async function handleMpPaymentRoutes({
         orderId: order.id,
         paymentStatus: order.paymentStatus,
         status: order.status,
-        order
+        order: toPublicOrderSummary(order)
       });
     } catch (e) {
       sendJson(res, e.status || 500, { ok: false, error: e.message });
@@ -381,5 +461,7 @@ async function handleMpPaymentRoutes({
 }
 
 module.exports = {
-  handleMpPaymentRoutes
+  handleMpPaymentRoutes,
+  toPublicOrderSummary,
+  resetCheckoutRateLimitsForTests
 };
